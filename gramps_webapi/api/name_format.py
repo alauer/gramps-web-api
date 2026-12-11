@@ -26,7 +26,7 @@ from typing import Any, Optional, Sequence
 
 from gramps.gen.config import config
 from gramps.gen.const import GRAMPS_LOCALE as glocale
-from gramps.gen.display.name import NameDisplay
+from gramps.gen.display.name import NameDisplay, NameDisplayError
 from gramps.gen.display.name import displayer as default_name_displayer
 from gramps.gen.lib import Name, Person, Surname
 from gramps.gen.utils.grampslocale import GrampsLocale
@@ -153,6 +153,60 @@ def format_name(
             return ""
         return name_displayer.format_str(name, name_format)
     return name_displayer.display_name(name)
+
+
+def raw_sorted_name(
+    raw_name: dict, name_displayer: NameDisplay = default_name_displayer
+) -> str:
+    """Return `name_displayer.sorted_name` of a name, from its raw data.
+
+    Why not Gramps' own `NameDisplay.raw_sorted_name`: for the built-in
+    formats it uses separate raw functions (`_raw_lnfn` etc.) that differ
+    from the object path, e.g. "Smith," instead of "Smith" for an empty
+    given name, so sorting by it would change the order. Instead, this calls
+    the very function that `sorted_name` ends up in (Gramps' generated
+    "cooked" format function), with the raw surname dicts it would otherwise
+    build from the Surname objects. Same text, without creating 53k Person
+    objects first.
+    """
+    fmt_str = _sort_format_string(raw_name.get("sort_as", 0), name_displayer)
+    format_function = NameDisplay.format_funcs.get(fmt_str)
+    if format_function is None:
+        # pylint: disable=protected-access
+        format_function = name_displayer._gen_cooked_func(fmt_str)
+        NameDisplay.format_funcs[fmt_str] = format_function
+    try:
+        return format_function(
+            raw_name["first_name"],
+            raw_name["surname_list"],
+            raw_name["suffix"],
+            raw_name["title"],
+            raw_name["call"],
+            raw_name["nick"],
+            raw_name["famnick"],
+        )
+    except (ValueError, TypeError) as exc:
+        # the same error `_format_str_base` raises for the object path
+        raise NameDisplayError("Incomplete format string") from exc
+
+
+def _sort_format_string(sort_as: int, name_displayer: NameDisplay) -> str:
+    """Return the format string `sorted_name` uses for a name's `sort_as`.
+
+    Mirrors `NameDisplay._is_format_valid`: unknown or inactive formats fall
+    back to the default format (0), whose function is the one of the
+    displayer's `default_format`.
+    """
+    formats = name_displayer.name_formats
+    entry = formats.get(sort_as)
+    if entry is None or not entry[2]:  # (name, fmt_str, active, fn, raw_fn)
+        sort_as = Name.DEF
+    if sort_as == Name.DEF:
+        sort_as = name_displayer.default_format
+    if sort_as not in formats or sort_as == Name.DEF:
+        # what `set_default_format` would have picked
+        sort_as = Name.LNFN
+    return formats[sort_as][1]
 
 
 def format_person_name(

@@ -34,7 +34,7 @@ from gramps.gen.soundex import soundex
 from gramps.gen.utils.db import get_birth_or_fallback, get_death_or_fallback
 
 from ..access import RestrictedDb
-from ..name_format import get_name_displayer
+from ..name_format import get_name_displayer, raw_sorted_name
 from .db_backend import (
     SQL_SORT_COLUMNS,
     has_secondary_columns,
@@ -322,11 +322,18 @@ def get_raw_sort_key_functions(
     """
     if gramps_class_name == "Tag":
         return {"change": lambda data: data["change"]}
-    return {
+    key_functions: Dict[str, Callable[[Any], Any]] = {
         "gramps_id": lambda data: locale.sort_key(data["gramps_id"]),
         "change": lambda data: data["change"],
         "private": lambda data: int(data["private"]),
     }
+    if gramps_class_name == "Person":
+        # same displayer as `Sort.by_person_sorted_name_key`
+        name_displayer = get_name_displayer(locale)
+        key_functions["name"] = lambda data: locale.sort_key(
+            raw_sorted_name(data["primary_name"], name_displayer)
+        )
+    return key_functions
 
 
 def _parse_sort_keys(
