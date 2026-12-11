@@ -354,3 +354,142 @@ paged list (`base.py:658-670`) with `get_raw_person_data_many`. That fixes
 finding 4's 53k-row-page regression and upstream's existing `gramps_id` one.
 Each core-owned piece should eventually become a Gramps PR, after Aaron's
 OK.
+
+## Follow-up: batch-read paged list pages (card t_c47a13b9)
+
+Branches: `perf/batch-page-reads` (off master, ff3f028) and
+`perf/combined-v2` (combined + raw-name-sort + batch-page-reads, 1c94683).
+Lab ports: 5116 and 5117.
+
+### Root cause
+
+- `api/resources/base.py:658-670` on master@7af6fc6 (the paged path), and
+  `:683-692` (the filter path), call `get_<class>_from_handle` once per
+  row. On SharedPostgreSQL that is one `SELECT ... WHERE handle = ? AND
+  treeid = ?` round trip per object.
+- master already has a batch read: `future_gramps/raw_data_many.py`, the
+  gramps#2574 backport. Two reasons it never helped here:
+  1. `dbapi_get_raw_data_many` deliberately falls back to one query per
+     handle when a subclass overrides `_get_raw_data`. The SharedPostgreSQL
+     addon (lab/prod v0.1.24, `shareddbapi.py:1217`) overrides it to scope
+     reads by `treeid`, and it has no `_get_raw_data_many` of its own. The
+     addon's `maintenance/gramps60` branch has one (`shareddbapi.py:1303`),
+     but that is not in a release we run.
+  2. `RestrictedDb` (`api/access/db.py:568`) exposed its batched,
+     visibility-checked `__get_raw_many` only for Person and Family.
+
+### Fix
+
+1. `future_gramps/shared_raw_data_many.py` holds a verbatim copy of the
+   addon's scoped `_get_raw_data_many` (`WHERE handle IN (...) AND treeid
+   = ?`, 500 handles per query). `dbloader.py` attaches it to the
+   SharedPostgreSQL class right after `make_database`, and only if the
+   class doesn't define its own. It becomes a no-op once the addon ships
+   that method.
+2. `RestrictedDb` exposes `get_raw_<table>_data_many` and
+   `_get_raw_data_many` for all 9 classes. Tags pass straight through to the
+   base db.
+3. `GrampsObjectResourceHelper.get_objects_from_handles` does one batch
+   read, then `data_to_object`, and returns the objects **in input handle
+   order**, leaving out missing or hidden ones. Gramps `ProxyDbBase`
+   handles, and dbs without a batch read, fall back to the old per-row
+   loop. The paged and filter paths use it. The explicit `handles=`
+   parameter still loops per row on purpose.
+
+Tests:
+- `tests/test_endpoints/test_batch_page_reads.py`: no per-object read on
+  any of the 10 list endpoints, page order, and batched equal to
+  one-by-one for owner, guest and filters.
+- `tests/test_access.py`: the batch read of every class equals the
+  one-by-one read on the privacy canary tree.
+- `tests/test_shared_postgresql.py`: pages stay in their own tree, and
+  Note, Event and Place each take 1 query.
+- `test_paging_sort.py::test_object_deleted_while_loading_page` now
+  simulates the delete in the batch read.
+
+### Numbers (lab PG, warm, median)
+
+`pagebench.py`, in ms:
+
+| case | master | raw-name-sort | batch-page-reads | combined-v2 |
+|---|---|---|---|---|
+| people 53k page, sort=name | 4110 | 8852 | 4038 | **6018** |
+| people 53k page, sort=gramps_id | 8746 | 8389 | 5260 | 5068 |
+| people 53k page, unsorted (default gramps_id) | 8453 | 8330 | 5190 | 5258 |
+| people 53k, no page (iter path, untouched) | 3991 | 3619 | 3634 | 3612 |
+| people page 50, sort=name | 3539 | 640 | 3243 | 628 |
+| people page 500, sort=name | 3679 | 724 | 3567 | 682 |
+| people page 500, sort=gramps_id | 208 | 216 | 169 | 149 |
+| families page 50 / 500 | 43 / 109 | 41 / 107 | 36 / 69 | 20 / 54 |
+| families all (16.6k), one page | 1983 | 1973 | 811 | 844 |
+| events page 50 / 500 | 67 / 122 | 66 / 120 | 63 / 84 | 47 / 67 |
+| events all (184k), one page | 19503 | 19064 | 5895 | 5827 |
+| notes page 50 / 500 | 48 / 93 | 47 / 91 | 44 / 55 | 26 / 39 |
+| notes all (74k), one page | 5646 | 5846 | 1346 | 1331 |
+| places / sources / citations / media page 500 | 100 / 79 / 139 / 98 | 104 / 78 / 142 / 95 | 61 / 44 / 102 / 56 | 46 / 28 / 84 / 41 |
+
+The original 9 `bench2` measurements, in ms:
+
+| measurement | master | raw-name-sort | batch | combined-v2 |
+|---|---|---|---|---|
+| person profile (30 random) | 27.0 | 26.7 | 26.9 | 10.5 |
+| I0511 full profile | 91.3 | 88.8 | 90.3 | 45.7 |
+| people page 50, sorted | 3565 | 640 | 3441 | 621 |
+| families page 50 | 41.2 | 40.0 | 36.7 | 19.9 |
+| all 53k people, handles only | 3753 | 3646 | 3670 | 3853 |
+| filter: I0511 ancestors | 513 | 461 | 384 | 305 |
+| filter: surname (full scan) | 6113 | 6008 | 6078 | 6273 |
+| write p50 under reads | 530 | 537 | 538 | 28 |
+| read p50 under writes | 37 | 39 | 45 | 14 |
+
+Small-page gains are 10–50 ms. Whole-table pages are 1.6–3.3x faster:
+events 19.5 s → 5.9 s, notes 5.6 s → 1.3 s. The batch read changes
+nothing on the unpaged iter path and the full-scan filter (±3–5 %, within
+noise).
+
+### Regression check: NOT fully gone
+
+- With `sort=name`, a 53k single page on **combined-v2 takes 6.0 s against
+  4.1 s on master**. Last run, raw-name-sort took 8.9 s, so the gap has
+  shrunk. It has not closed.
+- batch-page-reads alone is on par with master (4.0 s).
+- **Hypothesis, not verified:** on the raw-name-sort path the page is
+  sorted from `_iter_raw_data`, a full table read. The batch read then
+  reads all 53k rows a second time. Master has no raw name sort, so it
+  sorts loaded objects in a single read.
+- A likely fix: when the page covers most of the table, reuse the raw data
+  of the sort pass instead of reading it again. The cost only shows up on
+  near-whole-table pages. Pages of 50 or 500 are 5–6x faster than master.
+
+### Parity (all identical to master)
+
+- `bench2 parity` on 5110, 5115, 5116 and 5117: object counts and the full
+  I0511 profile (34786 B) are byte-identical.
+- The full 53k handle order is IDENTICAL for name, -name, gramps_id,
+  -gramps_id and name,-change on all three variants.
+
+### pytest (lab image, PG tests enabled via `GRAMPSWEB_TEST_*`)
+
+- batch-page-reads: 3457 passed, 0 failed.
+- combined-v2: 3538 passed, 0 failed.
+
+### Risk
+
+- **Visibility.** The batch read for guests goes through `RestrictedDb.
+  __get_raw_many`, which already served Person and Family. Tests check it
+  against the one-by-one read for every class.
+- **Order.** It is rebuilt from the input handle list, so the SQL `IN` order
+  doesn't matter.
+- **Tree scoping.** The patch reads with `AND treeid = ?`, covered by the
+  two-tree PG test. It is only attached when the addon lacks the method, so
+  it can't shadow a newer addon.
+- **Memory.** A whole-table page keeps the raw data of one page (≤
+  pagesize objects) in a dict. The old loop held the same objects.
+
+### Ownership
+
+- SharedPostgreSQL addon: the scoped `_get_raw_data_many` is already
+  upstream on `maintenance/gramps60`. It only needs a release; the webapi
+  patch is a stop-gap.
+- Core: none new. The gramps#2574 backport is reused.
+- webapi: the `RestrictedDb` exposure and `get_objects_from_handles`.
