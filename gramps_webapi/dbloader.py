@@ -51,6 +51,7 @@ from gramps.gen.user import UserBase
 from gramps.gen.utils.config import get_researcher
 from gramps.gen.utils.configmanager import ConfigManager
 
+from .future_gramps import shared_raw_data_many
 from .undodb import DbUndoSQLWeb
 
 _ = glocale.translation.gettext
@@ -218,6 +219,8 @@ class WebDbSessionManager:
                 dbid = file_handle.read().strip()
 
         db = make_database(dbid)
+        if dbid == "sharedpostgresql":
+            shared_raw_data_many.apply_patch(type(db))
 
         def create_undo_manager():
             if dbid == "sqlite":
