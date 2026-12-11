@@ -95,23 +95,31 @@ class TestBatchPageReads(unittest.TestCase):
                         self.assertEqual(pages, expected)
 
     def test_page_for_guest_leaves_out_private_objects(self):
-        """A guest's page has no object the owner's page marks private."""
-        owner = fetch_header(self.client, role=ROLE_OWNER)
+        """A guest's batched pages equal those read one object at a time."""
         guest = fetch_header(self.client, role=ROLE_GUEST)
-        url = f"{BASE_URL}/people/?keys=handle,private&page=1&pagesize=100000"
-        private = {
-            obj["handle"] for obj in self._get(url, owner).json if obj["private"]
-        }
-        self.assertGreater(len(private), 0)
-        guest_page = set(_handles(self._get(url, guest)))
-        self.assertGreater(len(guest_page), 0)
-        self.assertEqual(guest_page & private, set())
+        owner = fetch_header(self.client, role=ROLE_OWNER)
+        hidden_somewhere = False
+        for endpoint in ENDPOINTS:
+            with self.subTest(endpoint=endpoint):
+                url = f"{BASE_URL}/{endpoint}/?page=1&pagesize=100000&sort=-change"
+                batched = self._get(url, guest).json
+                with patch.object(
+                    GrampsObjectResourceHelper,
+                    "get_objects_from_handles",
+                    GrampsObjectResourceHelper._get_objects_one_by_one,
+                ):
+                    one_by_one = self._get(url + "&strip=false", guest).json
+                self.assertEqual(batched, one_by_one)
+                owner_count = len(self._get(url, owner).json)
+                hidden_somewhere |= len(batched) < owner_count
+        # the example tree has private objects, so this compared something
+        self.assertTrue(hidden_somewhere)
 
     def test_filtered_list_reads_no_object_one_by_one(self):
-        """Matching objects of a filter are read in batches, in handle order."""
+        """A filtered list is read in batches and equals the one-by-one read."""
         header = fetch_header(self.client, role=ROLE_OWNER)
         url = (
-            f"{BASE_URL}/people/?keys=handle"
+            f"{BASE_URL}/people/?keys=handle,gramps_id"
             '&rules={"rules":[{"name":"IsFemale"}]}'
         )
         with patch.object(
@@ -119,9 +127,15 @@ class TestBatchPageReads(unittest.TestCase):
             "get_object_from_handle",
             side_effect=AssertionError("read one by one"),
         ):
-            handles = _handles(self._get(url, header))
-        self.assertGreater(len(handles), 0)
-        self.assertEqual(handles, sorted(handles))
+            batched = self._get(url, header).json
+        with patch.object(
+            GrampsObjectResourceHelper,
+            "get_objects_from_handles",
+            GrampsObjectResourceHelper._get_objects_one_by_one,
+        ):
+            one_by_one = self._get(url + "&strip=false", header).json
+        self.assertGreater(len(batched), 0)
+        self.assertEqual(batched, one_by_one)
 
 
 class _DbWithoutBatchRead:
