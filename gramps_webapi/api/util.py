@@ -69,6 +69,7 @@ from ..const import DB_CONFIG_ALLOWED_KEYS, LOCALE_MAP, PRIMARY_GRAMPS_OBJECTS
 from ..dbmanager import WebDbManager
 from ..single_tree import get_single_tree_id
 from ..util.task_state import progress_reporter
+from . import read_cache
 from .access import AccessPolicy, RestrictedDb
 from .auth import has_permissions
 
@@ -284,7 +285,11 @@ def get_tree_from_jwt_or_fail() -> str:
 
 
 def get_db_outside_request(
-    tree: str, view_private: bool, readonly: bool, user_id: str
+    tree: str,
+    view_private: bool,
+    readonly: bool,
+    user_id: str,
+    cache_reads: bool = False,
 ) -> DbReadBase:
     """Open the database and get the current instance.
 
@@ -294,6 +299,10 @@ def get_db_outside_request(
     returns a `RestrictedDb` instance.
 
     If `readonly` is false, locks the database during the request.
+
+    If `cache_reads` is true (read-only handles only), objects read once
+    are remembered for the life of the handle, see `read_cache`. Only for
+    short-lived handles, such as the one of an HTTP request.
     """
     dbmgr = get_db_manager(tree)
     try:
@@ -303,6 +312,8 @@ def get_db_outside_request(
             HTTPStatus.INTERNAL_SERVER_ERROR,
             "The Gramps database needs a schema upgrade",
         )
+    if readonly and cache_reads:
+        read_cache.install(dbstate.db)
     if not view_private:
         if not readonly:
             # write access to a restricted DB is impossible & forbidden!
@@ -368,6 +379,7 @@ def get_db_handle(readonly: bool = True) -> DbReadBase:
             view_private=view_private,
             readonly=True,
             user_id=user_id,
+            cache_reads=current_app.config.get("REQUEST_READ_CACHE", True),
         )
         g.db = db
 
@@ -382,6 +394,9 @@ def get_db_handle(readonly: bool = True) -> DbReadBase:
         return g.db
 
     if not readonly and "db_write" not in g:
+        # reads after a write must see it, not what the read handle cached
+        if "db" in g:
+            read_cache.disable(g.db)
         # cache the DbState instance for the duration of
         # the request
         # cache the db instance for the duration of

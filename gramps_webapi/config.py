@@ -75,6 +75,8 @@ class DefaultConfig(object):
         "CACHE_THRESHOLD": 0,
         "CACHE_DEFAULT_TIMEOUT": 0,
     }
+    # remember the objects an HTTP request has read, for the rest of it
+    REQUEST_READ_CACHE = True
     POSTGRES_USER = None
     POSTGRES_PASSWORD = None
     POSTGRES_HOST = "localhost"
