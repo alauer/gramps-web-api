@@ -100,6 +100,8 @@ def test_real_tree_is_writable_after_close_fails(tree):
     """The metadata save in close() loses a write race to another connection (#1108)."""
     failed = tree.get_db(readonly=False).db
     failed.dbapi.execute("PRAGMA busy_timeout = 100")
+    # close() only saves metadata that changed, so make sure some did
+    failed.event_names.add("changed before a failed close")
     other = sqlite3.connect(os.path.join(tree.path, "sqlite.db"), isolation_level=None)
     other.execute("BEGIN IMMEDIATE")
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):

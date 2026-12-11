@@ -158,7 +158,7 @@ class MetadataWritesTest(unittest.TestCase):
         # name is dropped from the in-memory statistics
         db = self._open()
         with DbTxn("remove person", db) as trans:
-            db.remove_person_handle("P3", trans)
+            db.remove_person("P3", trans)
         del db.genderStats.stats["Name3"]
 
         # WHEN it is closed and reopened
