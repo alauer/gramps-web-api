@@ -565,10 +565,9 @@ class RestrictedDb(DbReadBase):
                 self.__visible_handles(class_name)
             ),
         }
-        if class_name in ("Person", "Family"):
-            methods[f"get_raw_{table}_data_many"] = partial(
-                self.__get_raw_many, class_name
-            )
+        methods[f"get_raw_{table}_data_many"] = partial(
+            self.__get_raw_many, class_name
+        )
         if class_name == "Media":
             # Gramps' name for `has_media_handle`
             methods["has_object_handle"] = methods["has_media_handle"]
@@ -581,6 +580,15 @@ class RestrictedDb(DbReadBase):
         if class_name == "Tag":
             return self.__db._get_raw_data(obj_key, handle)
         return self.__get_raw(class_name, handle)
+
+    def _get_raw_data_many(
+        self, obj_key: int, handles: Iterable[str]
+    ) -> Iterator[tuple[str, RawData]]:
+        """Yield (handle, sanitized raw data) of the visible objects, batched."""
+        class_name = KEY_TO_CLASS_MAP.get(obj_key)
+        if class_name == "Tag":
+            return _raw_data_many(self.__db, obj_key, handles)
+        return self.__get_raw_many(class_name, handles)
 
     def _iter_raw_data(self, obj_key: int) -> Iterator[tuple[str, RawData]]:
         """Iterate over the sanitized raw data of visible objects."""

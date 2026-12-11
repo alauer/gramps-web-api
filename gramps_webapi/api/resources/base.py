@@ -26,8 +26,11 @@ from flask_jwt_extended import get_jwt_identity
 from gramps.gen.const import GRAMPS_LOCALE as glocale
 from gramps.gen.db import DbTxn
 from gramps.gen.db.base import DbReadBase
+from gramps.gen.db.dbconst import CLASS_TO_KEY_MAP
 from gramps.gen.errors import HandleError
+from gramps.gen.lib.json_utils import data_to_object
 from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
+from gramps.gen.proxy.proxybase import ProxyDbBase
 from gramps.gen.utils.grampslocale import GrampsLocale
 from marshmallow import Schema
 from webargs import fields, validate
@@ -151,6 +154,37 @@ class GrampsObjectResourceHelper(GrampsJSONEncoder):
             "get_%s_from_handle", self.gramps_class_name
         )
         return query_method(handle)
+
+    def get_objects_from_handles(self, handles: list[str]) -> list[GrampsObject]:
+        """Get the objects with the given handles, in the order of the handles.
+
+        Handles of objects that don't exist (any more) or that the database
+        hides are left out. Reads a batch of objects per query where the
+        database can, instead of one query per object, which on a networked
+        PostgreSQL server costs a round trip each.
+        """
+        db = self.db_handle
+        read_many = getattr(db, "_get_raw_data_many", None)
+        if read_many is None or isinstance(db, ProxyDbBase):
+            # Gramps proxies decide what is visible per object, and their
+            # inherited batch read would bypass that
+            return self._get_objects_one_by_one(handles)
+        obj_key = CLASS_TO_KEY_MAP[self.gramps_class_name]
+        found = dict(read_many(obj_key, handles))
+        return [data_to_object(found[handle]) for handle in handles if handle in found]
+
+    def _get_objects_one_by_one(self, handles: list[str]) -> list[GrampsObject]:
+        objects = []
+        for handle in handles:
+            try:
+                obj = self.get_object_from_handle(handle)
+            except HandleError:
+                # object was deleted after the handles were fetched
+                continue
+            if obj is not None:
+                # None: no longer included by a proxy database
+                objects.append(obj)
+        return objects
 
     def _parse_object(self) -> GrampsObject:
         """Parse the object."""
@@ -657,17 +691,10 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     )
             if page is not None:
                 page_handles, total_items = page
-                objects = []
-                for handle in page_handles:
-                    try:
-                        obj = self.get_object_from_handle(handle)
-                    except HandleError:
-                        # object was deleted after the handles were fetched
-                        continue
-                    if obj is None:
-                        # object is no longer included by a proxy database
-                        continue
-                    objects.append(self.full_object(obj, args, locale=locale))
+                objects = [
+                    self.full_object(obj, args, locale=locale)
+                    for obj in self.get_objects_from_handles(page_handles)
+                ]
                 return self.response(200, objects, args, total_items=total_items)
 
         # ordered by handle, so ties are broken like in sort_handles_by_raw_data
@@ -679,17 +706,9 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
             matching = set(
                 apply_filter(self.db_handle, args, self.gramps_class_name, handles)
             )
-            objects = []
-            for handle in handles:
-                if handle not in matching:
-                    continue
-                try:
-                    obj = self.get_object_from_handle(handle)
-                except HandleError:
-                    # object was deleted after the handles were fetched
-                    continue
-                if obj is not None:
-                    objects.append(obj)
+            objects = self.get_objects_from_handles(
+                [handle for handle in handles if handle in matching]
+            )
         else:
             # load all objects to memory
             objects_name = GRAMPS_OBJECT_PLURAL[self.gramps_class_name]

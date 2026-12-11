@@ -48,6 +48,7 @@ from flask import Flask
 from flask.testing import FlaskClient
 from gramps.gen.const import USER_DIRLIST, USER_PLUGINS
 from gramps.gen.db import DbGeneric, DbTxn
+from gramps.gen.db.dbconst import CLASS_TO_KEY_MAP
 from gramps.gen.lib import (
     Event,
     EventRef,
@@ -544,6 +545,61 @@ class TestSharedPostgreSQLIsolation(unittest.TestCase):
                 self.assertEqual(
                     list(db.get_raw_family_data_many([LATE_FAMILY, "missing"])), []
                 )
+            finally:
+                db.close()
+
+    def test_paged_lists_read_own_tree_in_batches(self):
+        """Pages are read a batch per query, and only from the own tree."""
+        for username, label, extra in [
+            ("owner_a", "Alpha", ONLY_A_PERSON),
+            ("owner_b", "Beta", ONLY_B_PERSON),
+        ]:
+            with self.subTest(username=username):
+                rv = self.client.get(
+                    BASE_URL + "/people/?page=1&pagesize=10&sort=gramps_id",
+                    headers=self._header(username),
+                )
+                self.assertEqual(rv.status_code, 200)
+                self.assertEqual(
+                    [person["handle"] for person in rv.json], [SHARED_PERSON, extra]
+                )
+                surnames = rv.json[0]["primary_name"]["surname_list"]
+                self.assertEqual(surnames[0]["surname"], label)
+                rv = self.client.get(
+                    BASE_URL + "/notes/?page=1&pagesize=10",
+                    headers=self._header(username),
+                )
+                self.assertEqual(rv.status_code, 200)
+                self.assertEqual(
+                    [note["text"]["string"] for note in rv.json], [f"Note of {label}"]
+                )
+
+    def test_raw_data_many_other_classes(self):
+        """The scoped batch read covers every class, one query per batch."""
+        for dbmgr, label in ((self.dbmgr_a, "Alpha"), (self.dbmgr_b, "Beta")):
+            db = dbmgr.get_db().db
+            try:
+                # the addon's own one, or the one Gramps Web API adds
+                self.assertIn("_get_raw_data_many", vars(type(db)))
+                for class_name, handle in (
+                    ("Note", SHARED_NOTE),
+                    ("Event", SHARED_EVENT),
+                    ("Place", SHARED_PLACE),
+                ):
+                    with patch.object(
+                        db.dbapi, "execute", wraps=db.dbapi.execute
+                    ) as execute:
+                        found = dict(
+                            db._get_raw_data_many(
+                                CLASS_TO_KEY_MAP[class_name],
+                                [handle, "missing", handle],
+                            )
+                        )
+                    self.assertEqual(execute.call_count, 1, class_name)
+                    self.assertEqual(list(found), [handle])
+                    if class_name == "Note":
+                        text = found[handle]["text"]["string"]
+                        self.assertEqual(text, f"Note of {label}")
             finally:
                 db.close()
 

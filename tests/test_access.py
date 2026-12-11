@@ -208,6 +208,37 @@ def test_hidden_objects(tree, lookups):
     assert restricted.get_note_from_handle(handles["note_public_link"]) is not None
 
 
+def test_raw_data_many_equals_one_by_one_for_every_class(tree, lookups):
+    """The batch read of every class yields what reading one by one returns:
+    the same visible objects, sanitized the same, hidden ones left out."""
+    db, handles = tree
+    hidden_seen = False
+    for class_name in CLASS_NAMES:
+        key = CLASS_TO_KEY_MAP[class_name]
+        all_handles = list(db.method("iter_%s_handles", TABLES[class_name])())
+        # reversed, a repeat and a missing handle, as a page might ask
+        asked = all_handles[::-1] + all_handles[:1] + ["missing"]
+        single = RestrictedDb(db, GUEST)
+        expected = {
+            handle: data
+            for handle in dict.fromkeys(asked)
+            if (data := single._get_raw_data(key, handle)) is not None
+        }
+        batched = RestrictedDb(db, GUEST)
+        found = dict(batched._get_raw_data_many(key, asked))
+        assert found == expected, class_name
+        via_table = batched.method("get_raw_%s_data_many", TABLES[class_name])
+        assert dict(via_table(asked)) == expected, class_name
+        hidden_seen |= len(expected) < len(all_handles)
+    # the canaries make some objects hidden, so leaving them out was tested
+    assert hidden_seen
+    assert handles["note_private_link"] not in dict(
+        RestrictedDb(db, GUEST)._get_raw_data_many(
+            CLASS_TO_KEY_MAP["Note"], [handles["note_private_link"]]
+        )
+    )
+
+
 def test_surname_list(tree):
     """Like Gramps' surname list, of the first surnames of visible names."""
     db, _ = tree
