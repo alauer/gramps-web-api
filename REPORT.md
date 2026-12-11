@@ -493,3 +493,211 @@ noise).
   patch is a stop-gap.
 - Core: none new. The gramps#2574 backport is reused.
 - webapi: the `RestrictedDb` exposure and `get_objects_from_handles`.
+
+## Follow-up, round 2: large pages (card t_c47a13b9, review #117)
+
+Branches: `perf/batch-page-reads` @ `fcc0425`, `perf/combined-v2` @ `82bcf2d`.
+**The regression is gone.** A 53k `sort=name` single page on combined-v2
+now takes **4.0 s, against 4.2 s on master**.
+
+### Correction: the "read twice" hypothesis above was wrong
+
+The section above put the 6.0 s down to the raw name sort reading the
+table and the batch read reading it again. The reviewer's probe disproved
+that:
+
+- The same request with `pagesize=1` takes **623 ms** on combined-v2,
+  against 3606 ms on master.
+- So the whole raw sort pass costs about 0.6 s. The other ~5.2 s went to
+  reading and building the 53k-row page itself.
+
+In-container profiling (`docker exec … python -` probes, lab PG, 53,658
+people) split those 5.2 s into two causes.
+
+1. **GC pressure from collecting before converting**
+   (`base.py:173` at ff3f028: `found = dict(read_many(...))`, followed by
+   `data_to_object` per row).
+   - All 53k raw `DataDict`s were alive while 5.7M nested objects were
+     built, so every cyclic GC pass walked them too.
+   - Owner, whole table:
+
+     | read | time | GC passes |
+     |---|---|---|
+     | collect, then convert | 4099 ms | 2342 |
+     | convert while streaming | 3123 ms | 1270 |
+     | `iter_people` | 3059 ms | 1274 |
+
+   - With `gc.disable()`, all three take 1.6–1.9 s.
+
+2. **IN-list point reads lose to a sequential scan on large pages, mainly
+   for guests.**
+   - `RestrictedDb.__get_raw_many` also looks up visibility, a batch at a
+     time.
+   - Both columns below convert while streaming; only the read differs
+     (ms, people):
+
+     | page share | owner, by handle | owner, scan | guest, by handle | guest, scan |
+     |---|---|---|---|---|
+     | 0.25 | 837 | 1163 | 1437 | 2058 |
+     | 0.50 | 1753 | 1938 | 3508 | 2889 |
+     | 0.75 | 2661 | 2759 | 5352 | 3831 |
+     | 1.00 | 3655 | 3578 | 7308 | 4724 |
+
+   - Events (184k) show the same crossover: the scan wins from 0.5 for a
+     guest and from about 0.75 for an owner.
+
+A third, smaller cost remains for a near-whole page that SQL can't sort,
+such as `sort=name`. The raw sort reads the table once for the keys, and
+the page read reads it again.
+- The object path reads once and sorts loaded objects: about 4.0 s for an
+  owner and 5.3 s for a guest, whatever the page size.
+- Raw sort plus page read costs the same at about 85 % of the table for an
+  owner and about 50–75 % for a guest. Beyond that it is slower.
+
+### Fix (both new commits on `perf/batch-page-reads`, merged cleanly into combined-v2)
+
+All changes are in `gramps_webapi/api/resources/base.py` (line numbers at
+fcc0425):
+
+- `get_objects_from_handles` (`:199`) **converts while streaming** (`:226`).
+  The output is still rebuilt from the input handle list, so the order is
+  the page order.
+- **Large-page scan.**
+  - When the page holds ≥ `SCAN_PAGE_SHARE` = 0.5 of its table (`:90`), the
+    rows come from `_scan_raw_data` (`:110`): the database's own
+    `_iter_raw_data`, filtered to the page handles.
+  - That is the same scan a full listing uses. On SharedPostgreSQL it is
+    tree-scoped (`WHERE treeid = ?`). On `RestrictedDb` it is
+    visibility-filtered and sanitised (`__iter_raw`).
+  - So privacy and tree scope are those of `iter_people` and friends.
+  - The filtered-list path passes its total, so a filter matching most
+    objects is scanned too.
+- **Object sort for near-whole pages.**
+  - When SQL can't page the request and the page is ≥
+    `OBJECT_SORT_PAGE_SHARE` = 0.8 of the table (`:97`, `:736-740`), the
+    raw sort is skipped.
+  - The request falls through to the existing one-pass path: read all
+    objects, then `sort_objects`, then slice.
+  - That is exactly what master does for every such page, so these pages
+    cannot be slower than master by construction.
+- `_get_objects_one_by_one` takes the same arguments, so tests can swap the
+  two.
+
+Tests (all in the lab image with PG enabled):
+
+- `tests/test_endpoints/test_batch_page_reads.py::TestLargePageReads`:
+  - Only pages of ≥ 0.5 of the table are scanned (owner and guest, all 10
+    endpoints).
+  - A 60 % page read by scan equals the same page read by handle and equals
+    the head of the full sorted list (owner and guest, all endpoints,
+    `gramps_id` and `-change`).
+  - With SQL paging off, a 50 % page is raw-sorted and a 100 % page is
+    sorted as objects, and both equal slices of the full list.
+  - An `Everyone` filter is scanned, and equals the list read by handle.
+- `TestLargeShare` covers the threshold and page-length edge cases.
+- `tests/test_shared_postgresql.py::test_paged_lists_read_own_tree_in_batches`
+  now runs under both strategies (never scan / always scan). Each tree sees
+  only its own people and notes.
+
+### Numbers (lab PG, warm, median; ms)
+
+`pagebench.py`, `bigpage.py` and `sortparity2.py`. Ports: 5110 = master,
+5115 = raw-name-sort, 5116 = batch-page-reads @ fcc0425, 5117 = combined-v2
+@ 82bcf2d.
+
+| case | master | raw-name-sort | batch-page-reads | combined-v2 |
+|---|---|---|---|---|
+| people 53k page, sort=name | 4169 | 9017 | 3887 | **4012** |
+| people 53k page, sort=gramps_id | 8677 | 8589 | 3848 | 3864 |
+| people 53k page, no sort | 8791 | 8423 | 3965 | 3782 |
+| people 53k, no page (iter path) | 3761 | 3734 | 3559 | 3872 |
+| people page 50, sort=name | 3514 | 647 | 3531 | 627 |
+| people page 50, sort=gramps_id | 78 | 78 | 73 | 56 |
+| people page 500, sort=name | 3630 | 733 | 3512 | 684 |
+| people page 500, sort=gramps_id | 206 | 216 | 163 | 145 |
+| families page 50 / 500 | 43 / 122 | 41 / 108 | 36 / 70 | 20 / 56 |
+| families all, one page | 1925 | 1949 | 619 | 617 |
+| events page 50 / 500 | 69 / 128 | 69 / 123 | 64 / 84 | 46 / 67 |
+| events all (184k), one page | 19291 | 19418 | 4503 | 4508 |
+| notes page 50 / 500 | 48 / 99 | 50 / 98 | 45 / 57 | 27 / 40 |
+| notes all (74k), one page | 5581 | 5410 | 1015 | 974 |
+| places / sources / citations page 500 | 101 / 80 / 141 | 102 / 79 / 139 | 62 / 45 / 103 | 45 / 28 / 85 |
+| repositories / media page 500 | 29 / 94 | 29 / 92 | 28 / 59 | 10 / 41 |
+| 5000 page, sort=name (`bigpage`) | 4014 | 1353 | 3477 | 895 |
+
+The 9 bench2 measurements (`bench2.py bench 5110 5115 5116 5117`):
+
+| measurement | master | raw-name-sort | batch-page-reads | combined-v2 |
+|---|---|---|---|---|
+| person profile (30 random) | 28.0 | 27.3 | 27.6 | 10.5 |
+| full profile (I0511) | 93.3 | 92.6 | 90.0 | 42.9 |
+| people page 50, sorted | 3500 | 655 | 3669 | 631 |
+| families page 50 | 40.6 | 41.1 | 37.1 | 20.0 |
+| all 53k people, handles only | 3778 | 3704 | 3810 | 3791 |
+| filter: ancestors of I0511 | 477 | 488 | 396 | 302 |
+| filter: surname (full scan) | 6116 | 6023 | 6054 | 6155 |
+| under writes: write p50 | 531 | 536 | 537 | 29 |
+| under writes: read p50 | 38 | 39 | 47 | 14 |
+
+- **The "under writes" read p50 of 47 ms on batch-page-reads is noise.**
+  That row reads `/api/people/<handle>?profile=self`, which this branch
+  doesn't touch.
+  - A re-run of 5116 against 5110 gave 40 ms against 32 ms.
+  - 5110 then managed only 1044 reads in the window, against 2085 on 5116,
+    so the two endpoints were not under equal load.
+  - Treat it as within the bench's run-to-run noise. It is not a
+    regression.
+- **Unchanged by this branch (±3 %):** the unpaged iter path and the
+  full-scan filter. Neither uses `get_objects_from_handles`'s paged
+  callers.
+- **combined-v2 "people page 50, sort=name"** is raw-name-sort's gain. It is
+  unaffected, because 50 rows are far below both thresholds.
+
+### Parity (all identical to master)
+
+- `bench2 parity 5110 5115 5116 5117` gives PARITY OK. Object counts and the
+  full I0511 profile (34786 B) are byte-identical.
+- `sortparity2.py`: the full 53k handle order is IDENTICAL to master for
+  name, -name, gramps_id, -gramps_id and name,-change, on 5115, 5116 and
+  5117.
+
+### pytest (lab image, `testrun.sh`, `-n 8`, PG tests enabled via `GRAMPSWEB_TEST_*`)
+
+- batch-page-reads @ fcc0425: **3465 passed, 0 failed, 0 skipped**.
+- combined-v2 @ 82bcf2d: **3546 passed, 0 failed, 0 skipped**.
+
+### Risk
+
+- **Thresholds are lab-tuned.**
+  - 0.5 and 0.8 come from one 53k/184k tree on one networked PG.
+  - On a much smaller tree both strategies take milliseconds, so the choice
+    doesn't matter.
+  - On SQLite the scan and the batch read are both local. The SQLite
+    variants were not re-measured in this round.
+  - The constants are module-level, so they are easy to tune or override.
+- **Privacy on the scan path.** It reuses `_iter_raw_data`, the same method
+  the unpaged list uses for guests. The new tests compare it with the
+  by-handle read for a guest, on every class.
+- **Proxy databases.** `ProxyDbBase` handles still fall back to the
+  one-by-one read before either strategy applies, so nothing changes for
+  them.
+- **Concurrent deletes.** The scan, like the batch read, simply leaves out
+  handles that no longer exist. `test_object_deleted_while_loading_page`
+  still passes, because a 5-row page is below both thresholds. The scan
+  path skips missing rows the same way, by construction (`if handle in
+  found`).
+- **Memory.** Converting while streaming holds one object per page row and
+  no raw-data copy. That is less than before, and the same as the old
+  per-row loop.
+
+### Ownership
+
+- **webapi only.** Both new behaviours live in `api/resources/base.py`.
+- No core or addon change is needed beyond what the section above lists:
+  the addon's scoped `_get_raw_data_many` still needs a release.
+- **Core observation, not reported upstream.** `json_utils.data_to_object`
+  is GC-heavy for large batches. `iter_people` pays the same ~1.5 s of GC on
+  53k people.
+  - A core-side `gc.freeze()` or a batch-friendly constructor could speed
+    up every whole-table read.
+  - This is left here as a note, per the no-upstream rule.
