@@ -226,7 +226,11 @@ class GrampsObjectResourceHelper(GrampsJSONEncoder):
         found = {handle: data_to_object(data) for handle, data in rows}
         return [found[handle] for handle in handles if handle in found]
 
-    def _get_objects_one_by_one(self, handles: list[str]) -> list[GrampsObject]:
+    def _get_objects_one_by_one(
+        self, handles: list[str], total_objects: int = 0
+    ) -> list[GrampsObject]:
+        # `total_objects` unused: same signature as `get_objects_from_handles`,
+        # so tests can swap one for the other
         objects = []
         for handle in handles:
             try:
