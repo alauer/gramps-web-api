@@ -19,7 +19,7 @@
 
 """Base for Gramps object API resources."""
 
-from typing import TypeVar
+from typing import Any, Iterator, TypeVar
 
 from flask import abort, request
 from flask_jwt_extended import get_jwt_identity
@@ -79,6 +79,47 @@ from .util import (
 )
 
 T = TypeVar("T", bound=GrampsObject)
+
+# A page that holds a large share of its table is read differently, see
+# `is_large_share`. Measured on the lab PostgreSQL tree (53k people, 184k
+# events, convert-while-streaming in all cases):
+# - Reading by scan instead of by handle: for a guest, whose batch read also
+#   looks up visibility a batch at a time, the scan wins from about half the
+#   table on (53k people, whole table: 4.7 s scan vs 7.3 s by handle). For an
+#   owner both are within ~10 % from there on; below it, by handle wins.
+SCAN_PAGE_SHARE = 0.5
+# - Sorting as whole objects instead of by raw data plus a page read: the
+#   object sort reads the table once, the raw sort reads it once for the
+#   keys and again for the page. The object sort costs the same for any page
+#   size (owner ~4.0 s, guest ~5.3 s for 53k people) and wins from ~85 % of
+#   the table on for an owner, ~75 % for a guest. It is also what master
+#   does for every page, so it can't be slower than master.
+OBJECT_SORT_PAGE_SHARE = 0.8
+
+
+def is_large_share(count: int, total: int, share: float) -> bool:
+    """Whether `count` objects are at least `share` of `total`."""
+    return total > 0 and count >= share * total
+
+
+def _page_length(total: int, offset: int, pagesize: int) -> int:
+    """Number of objects on a page of `total` objects."""
+    return max(0, min(pagesize, total - offset))
+
+
+def _scan_raw_data(
+    db: DbReadBase, obj_key: int, handles: list[str]
+) -> Iterator[tuple[str, Any]]:
+    """Yield (handle, raw data) of the objects with the given handles, scanning.
+
+    The scan is the database's `_iter_raw_data`, so it is scoped and
+    filtered exactly like a full listing: to the tree on SharedPostgreSQL,
+    to visible, sanitized objects on a `RestrictedDb`.
+    """
+    wanted = set(handles)
+    for handle, data in db._iter_raw_data(obj_key):
+        if handle in wanted:
+            yield handle, data
 
 
 class GrampsObjectResourceHelper(GrampsJSONEncoder):
@@ -155,13 +196,17 @@ class GrampsObjectResourceHelper(GrampsJSONEncoder):
         )
         return query_method(handle)
 
-    def get_objects_from_handles(self, handles: list[str]) -> list[GrampsObject]:
+    def get_objects_from_handles(
+        self, handles: list[str], total_objects: int = 0
+    ) -> list[GrampsObject]:
         """Get the objects with the given handles, in the order of the handles.
 
         Handles of objects that don't exist (any more) or that the database
         hides are left out. Reads a batch of objects per query where the
         database can, instead of one query per object, which on a networked
-        PostgreSQL server costs a round trip each.
+        PostgreSQL server costs a round trip each. If the handles are a
+        large share of the `total_objects` of their class, scans the table
+        instead.
         """
         db = self.db_handle
         read_many = getattr(db, "_get_raw_data_many", None)
@@ -170,8 +215,16 @@ class GrampsObjectResourceHelper(GrampsJSONEncoder):
             # inherited batch read would bypass that
             return self._get_objects_one_by_one(handles)
         obj_key = CLASS_TO_KEY_MAP[self.gramps_class_name]
-        found = dict(read_many(obj_key, handles))
-        return [data_to_object(found[handle]) for handle in handles if handle in found]
+        if is_large_share(len(handles), total_objects, SCAN_PAGE_SHARE):
+            rows = _scan_raw_data(db, obj_key, handles)
+        else:
+            rows = read_many(obj_key, handles)
+        # Converted while streaming, not after collecting all raw data: tens
+        # of thousands of raw dicts kept alive while the objects are built
+        # make every cyclic GC pass walk them too, which cost ~1 s on a
+        # 53k-person page.
+        found = {handle: data_to_object(data) for handle, data in rows}
+        return [found[handle] for handle in handles if handle in found]
 
     def _get_objects_one_by_one(self, handles: list[str]) -> list[GrampsObject]:
         objects = []
@@ -676,24 +729,33 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                 locale=locale,
             )
             if page is None:
-                sorted_handles = sort_handles_by_raw_data(
-                    self.db_handle,
-                    self.gramps_class_name,
-                    query_method(),
-                    sort,
-                    locale=locale,
-                    try_sql=False,
-                )
-                if sorted_handles is not None:
-                    page = (
-                        sorted_handles[offset : offset + args["pagesize"]],
-                        len(sorted_handles),
+                all_handles = query_method()
+                if not is_large_share(
+                    _page_length(len(all_handles), offset, args["pagesize"]),
+                    len(all_handles),
+                    OBJECT_SORT_PAGE_SHARE,
+                ):
+                    # a larger page is read and sorted as whole objects below
+                    sorted_handles = sort_handles_by_raw_data(
+                        self.db_handle,
+                        self.gramps_class_name,
+                        all_handles,
+                        sort,
+                        locale=locale,
+                        try_sql=False,
                     )
+                    if sorted_handles is not None:
+                        page = (
+                            sorted_handles[offset : offset + args["pagesize"]],
+                            len(sorted_handles),
+                        )
             if page is not None:
                 page_handles, total_items = page
                 objects = [
                     self.full_object(obj, args, locale=locale)
-                    for obj in self.get_objects_from_handles(page_handles)
+                    for obj in self.get_objects_from_handles(
+                        page_handles, total_objects=total_items
+                    )
                 ]
                 return self.response(200, objects, args, total_items=total_items)
 
@@ -707,7 +769,8 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                 apply_filter(self.db_handle, args, self.gramps_class_name, handles)
             )
             objects = self.get_objects_from_handles(
-                [handle for handle in handles if handle in matching]
+                [handle for handle in handles if handle in matching],
+                total_objects=len(handles),
             )
         else:
             # load all objects to memory

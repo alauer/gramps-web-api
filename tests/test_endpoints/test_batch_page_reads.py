@@ -22,7 +22,12 @@
 import unittest
 from unittest.mock import patch
 
-from gramps_webapi.api.resources.base import GrampsObjectResourceHelper
+from gramps_webapi.api.resources import base
+from gramps_webapi.api.resources.base import (
+    GrampsObjectResourceHelper,
+    _page_length,
+    is_large_share,
+)
 from gramps_webapi.auth.const import ROLE_GUEST, ROLE_OWNER
 from gramps_webapi.future_gramps import shared_raw_data_many
 
@@ -130,6 +135,135 @@ class TestBatchPageReads(unittest.TestCase):
             one_by_one = self._get(url + "&strip=false", header).json
         self.assertGreater(len(batched), 0)
         self.assertEqual(batched, one_by_one)
+
+
+class TestLargePageReads(unittest.TestCase):
+    """Pages holding much of a table are scanned, or sorted as objects."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.client = get_test_client()
+
+    def _handles(self, url, header):
+        rv = self.client.get(url, headers=header)
+        self.assertEqual(rv.status_code, 200, url)
+        return _handles(rv)
+
+    def _total(self, endpoint, header):
+        rv = self.client.get(f"{BASE_URL}/{endpoint}/?keys=handle", headers=header)
+        return len(rv.json)
+
+    def test_large_page_is_scanned_and_small_page_read_by_handle(self):
+        for role in [ROLE_OWNER, ROLE_GUEST]:
+            header = fetch_header(self.client, role=role)
+            for endpoint in ENDPOINTS:
+                total = self._total(endpoint, header)
+                for pagesize, scanned in [(1, total <= 2), (total, True)]:
+                    with self.subTest(role=role, endpoint=endpoint, pagesize=pagesize):
+                        # GIVEN a page of 1 object or of the whole table
+                        url = (
+                            f"{BASE_URL}/{endpoint}/?keys=handle,change"
+                            f"&page=1&pagesize={pagesize}&sort=-change"
+                        )
+                        # WHEN it is requested
+                        with patch.object(
+                            base, "_scan_raw_data", wraps=base._scan_raw_data
+                        ) as scan:
+                            self._handles(url, header)
+                        # THEN only the large page is read by scanning
+                        self.assertEqual(scan.called, scanned)
+
+    def test_large_page_scan_equals_read_by_handle(self):
+        """Scanned pages keep page order and leave out what a guest can't see."""
+        for role in [ROLE_OWNER, ROLE_GUEST]:
+            header = fetch_header(self.client, role=role)
+            for endpoint in ENDPOINTS:
+                total = self._total(endpoint, header)
+                sorts = ["-change"] if endpoint == "tags" else ["gramps_id", "-change"]
+                for sort in sorts:
+                    with self.subTest(role=role, endpoint=endpoint, sort=sort):
+                        # GIVEN a page of 60 % of the table, past the scan share
+                        pagesize = max(int(total * 0.6), 1)
+                        url = (
+                            f"{BASE_URL}/{endpoint}/?keys=handle,private&page=1"
+                            f"&pagesize={pagesize}&sort={sort}"
+                        )
+                        # WHEN it is read by scanning and, with the scan
+                        # disabled, by handle
+                        scanned = self._handles(url, header)
+                        with patch.object(base, "SCAN_PAGE_SHARE", 2.0):
+                            by_handle = self._handles(url + "&strip=false", header)
+                        # THEN both are the same page of the full sorted list
+                        full = self._handles(
+                            f"{BASE_URL}/{endpoint}/?keys=handle&sort={sort}", header
+                        )
+                        self.assertEqual(scanned, full[:pagesize])
+                        self.assertEqual(scanned, by_handle)
+
+    def test_large_page_without_sql_sort_is_sorted_as_objects(self):
+        """Without a SQL sort, a near-whole-table page skips the raw sort."""
+        for role in [ROLE_OWNER, ROLE_GUEST]:
+            header = fetch_header(self.client, role=role)
+            total = self._total("people", header)
+            full = self._handles(
+                f"{BASE_URL}/people/?keys=handle&sort=-change,gramps_id", header
+            )
+            for pagesize, raw_sorted in [(total // 2, True), (total, False)]:
+                with self.subTest(role=role, pagesize=pagesize):
+                    # GIVEN the SQL sort is unavailable
+                    url = (
+                        f"{BASE_URL}/people/?keys=handle,gramps_id&page=1"
+                        f"&pagesize={pagesize}&sort=-change,gramps_id"
+                    )
+                    with patch.object(
+                        base, "page_handles_in_sql", return_value=None
+                    ), patch.object(
+                        base,
+                        "sort_handles_by_raw_data",
+                        wraps=base.sort_handles_by_raw_data,
+                    ) as raw_sort:
+                        # WHEN half or all of the table is requested as a page
+                        page = self._handles(url, header)
+                    # THEN only the half page is sorted by raw data, and both
+                    # are slices of the full sorted list
+                    self.assertEqual(raw_sort.called, raw_sorted)
+                    self.assertEqual(page, full[:pagesize])
+
+    def test_filtered_list_matching_most_objects_is_scanned(self):
+        header = fetch_header(self.client, role=ROLE_GUEST)
+        # GIVEN a filter that matches every person
+        url = (
+            f"{BASE_URL}/people/?keys=handle,gramps_id"
+            '&rules={"rules":[{"name":"Everyone"}]}'
+        )
+        # WHEN the filtered list is requested
+        with patch.object(base, "_scan_raw_data", wraps=base._scan_raw_data) as scan:
+            scanned = self._handles(url, header)
+        # THEN it is scanned, and equals the list read by handle
+        self.assertTrue(scan.called)
+        with patch.object(base, "SCAN_PAGE_SHARE", 2.0):
+            by_handle = self._handles(url + "&strip=false", header)
+        self.assertEqual(scanned, by_handle)
+
+
+class TestLargeShare(unittest.TestCase):
+    """Which pages count as a large share of their table."""
+
+    def test_is_large_share_at_and_above_share_is_true(self):
+        self.assertTrue(is_large_share(50, 100, 0.5))
+        self.assertTrue(is_large_share(100, 100, 0.5))
+
+    def test_is_large_share_below_share_is_false(self):
+        self.assertFalse(is_large_share(49, 100, 0.5))
+
+    def test_is_large_share_with_unknown_total_is_false(self):
+        self.assertFalse(is_large_share(0, 0, 0.5))
+        self.assertFalse(is_large_share(10, 0, 0.5))
+
+    def test_page_length_of_last_and_past_the_end_page(self):
+        self.assertEqual(_page_length(total=10, offset=0, pagesize=4), 4)
+        self.assertEqual(_page_length(total=10, offset=8, pagesize=4), 2)
+        self.assertEqual(_page_length(total=10, offset=12, pagesize=4), 0)
 
 
 class _DbWithoutBatchRead:

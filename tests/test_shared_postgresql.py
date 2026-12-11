@@ -62,6 +62,7 @@ from gramps.gen.lib import (
 )
 
 from gramps_webapi.api.cache import get_db_last_change_timestamp
+from gramps_webapi.api.resources import base
 from gramps_webapi.api.resources.util import (
     add_family_update_refs,
     preload_event_backlinks,
@@ -549,30 +550,38 @@ class TestSharedPostgreSQLIsolation(unittest.TestCase):
                 db.close()
 
     def test_paged_lists_read_own_tree_in_batches(self):
-        """Pages are read a batch per query, and only from the own tree."""
+        """Pages are read only from the own tree, by handle and by scan."""
+        # never scan, always scan; `keys` differ so no response is cached
+        strategies = [(2.0, "handle,primary_name"), (0.0, "primary_name,handle")]
         for username, label, extra in [
             ("owner_a", "Alpha", ONLY_A_PERSON),
             ("owner_b", "Beta", ONLY_B_PERSON),
         ]:
-            with self.subTest(username=username):
-                rv = self.client.get(
-                    BASE_URL + "/people/?page=1&pagesize=10&sort=gramps_id",
-                    headers=self._header(username),
-                )
-                self.assertEqual(rv.status_code, 200)
-                self.assertEqual(
-                    [person["handle"] for person in rv.json], [SHARED_PERSON, extra]
-                )
-                surnames = rv.json[0]["primary_name"]["surname_list"]
-                self.assertEqual(surnames[0]["surname"], label)
-                rv = self.client.get(
-                    BASE_URL + "/notes/?page=1&pagesize=10",
-                    headers=self._header(username),
-                )
-                self.assertEqual(rv.status_code, 200)
-                self.assertEqual(
-                    [note["text"]["string"] for note in rv.json], [f"Note of {label}"]
-                )
+            for scan_share, keys in strategies:
+                with self.subTest(username=username, scan_share=scan_share):
+                    with patch.object(base, "SCAN_PAGE_SHARE", scan_share):
+                        rv = self.client.get(
+                            BASE_URL + f"/people/?keys={keys}&page=1&pagesize=10"
+                            "&sort=gramps_id",
+                            headers=self._header(username),
+                        )
+                        self.assertEqual(rv.status_code, 200)
+                        self.assertEqual(
+                            [person["handle"] for person in rv.json],
+                            [SHARED_PERSON, extra],
+                        )
+                        surnames = rv.json[0]["primary_name"]["surname_list"]
+                        self.assertEqual(surnames[0]["surname"], label)
+                        rv = self.client.get(
+                            BASE_URL + f"/notes/?keys=text,handle&page=1&pagesize=10"
+                            f"&strip={scan_share > 1}",
+                            headers=self._header(username),
+                        )
+                        self.assertEqual(rv.status_code, 200)
+                        self.assertEqual(
+                            [note["text"]["string"] for note in rv.json],
+                            [f"Note of {label}"],
+                        )
 
     def test_raw_data_many_other_classes(self):
         """The scoped batch read covers every class, one query per batch."""
