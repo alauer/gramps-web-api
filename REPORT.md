@@ -14,7 +14,8 @@ The PostgreSQL penalty is **not** slow SQL. Server time per request is
 1-11 ms. The penalty comes from **round trips**: Gramps Web API reopens the
 tree on every request, and Gramps' desktop-oriented open, close and
 one-object-per-query reads cost hundreds or thousands of statements per
-request. Three prototypes remove most of that:
+request. Three prototypes remove most of that. A fourth (raw-name-sort)
+fixes the one slow list view, which is Python-bound on both backends:
 
 | measurement (median) | A: SQLite 3.26 | B: PG 3.26 | PG master | PG write-path | PG tree-open¹ | PG read-cache | PG combined² |
 |---|---|---|---|---|---|---|---|
@@ -33,6 +34,11 @@ tree-open plus read-cache. ³ From the earlier runs (`base-1505`,
 `write-path`). The 7-way run lost its token after 15 minutes, a bench bug
 that is now fixed. `final2` re-runs A / master / write-path / combined; see
 *Final bench* below.
+
+**`perf/raw-name-sort`** (separate run, `results/sortbench.txt`): people page
+50, `sort=name`: A 3559 / PG master 3445 / **PG raw-name-sort 650 ms**. That
+is 5.3x faster than master and 5.5x faster than SQLite today. Finding 4
+covers its one regression (a single 53k-row page).
 
 Headline results: **writes are 19x faster (542 → 28 ms combined; 64 ms with
 write-path alone), now faster than SQLite's 46 ms. A single-person profile
@@ -53,6 +59,9 @@ prototype.
   open/close or on one request, in-process inside the container.
 - `tools/fetchcount.py` counts raw object reads per request, total and
   distinct.
+- `tools/sortparity.py` compares the full 53k-person order of `sort=name`,
+  `-name` and `name,-change` across ports. `tools/sortbench.py` and
+  `tools/bigpage.py` time sorted pages of 50 to 53k rows.
 - `tools/testrun.sh` runs upstream's pytest suite inside the lab image
   against a throwaway `postgres:17` (as upstream's `test-base-image` CI
   job does). See finding 7: the PostgreSQL tests only run with a lab fix.
@@ -190,24 +199,70 @@ small gain (reads there are in-process). **Owner: webapi.** The next step
 is batching the 54 remaining `find_backlink_handles` and the per-event
 reads with the existing `_get_raw_data_many` backport.
 
-### 4. `sort=name` deserializes all 53k people (both backends) — impact: high for list views, effort: small. **Not prototyped.**
+### 4. `sort=name` deserializes all 53k people (both backends) (raw-name-sort) — impact: high for list views, effort: small
 
 **Root cause.** `get_raw_sort_key_functions` (`api/resources/sort.py:315`)
-only knows `gramps_id`, `change` and `private`. `sort=name` therefore falls
-through to `sort_objects`, which builds every Person object
-(`base.py:706`). cProfile of one request: 7.8 s total, of which
-`json_utils.data_to_object` takes 4.3 s (5.7M calls) and
-`_iter_raw_data` takes 2.2 s.
+only knows `gramps_id`, `change` and `private`. `sort=name`, the people
+list's name column, therefore falls through to `sort_objects`, which builds
+every Person object (`base.py:706`). cProfile of one request: 7.8 s total,
+of which `json_utils.data_to_object` takes 4.3 s (5.7M calls) and
+`_iter_raw_data` takes 2.2 s. The cost is Python, so SQLite pays it too.
 
-**Proposed fix.** Add a raw `name` key:
-`locale.sort_key(name_displayer.raw_sorted_name(data["primary_name"]))`.
-Gramps already provides `raw_sorted_name`
-(`gramps/gen/display/name.py:995`). It needs a parity test against
-`by_person_sorted_name_key` covering custom name formats (#1222 just
-changed those). Expected: ~3.5 s → ~1.5 s on both backends, from
-skipping the 4.3 s of object construction. Going further means keeping a
-precomputed sort-name column, which is a core schema change.
-**Owner: webapi. Helps SQLite equally.** This is the next prototype to do.
+**Fix (prototype `perf/raw-name-sort`).** A raw `name` key for Person
+(`sort.py`), computed by a new `name_format.raw_sorted_name()`. That calls
+the **same generated Gramps format function** that
+`NameDisplay.sorted_name` ends up in, and passes it the raw surname dicts
+that Gramps would otherwise build from `Surname` objects. The format is
+resolved like `_is_format_valid` (an inactive or unknown `sort_as` falls
+back to the default format), and it uses the same per-locale/tree
+displayer as `Sort.by_person_sorted_name_key`. Gramps' own
+`NameDisplay.raw_sorted_name` (`gramps/gen/display/name.py:995`) is **not**
+usable: its built-in raw functions disagree with the object path. Measured
+in the lab image (`tools/rawname_check.py`), an empty given name gives
+`'Smith'` via `sorted_name` and `'Smith,'` via `raw_sorted_name`, so the
+order would change. That is a small core bug worth reporting.
+
+**Measured** (`results/sortbench.txt`, `bigpage.txt`; A = SQLite 3.26,
+M = PG master, R = PG raw-name-sort, medians):
+
+| request | A | M | R |
+|---|---|---|---|
+| page 1, 50, `sort=name` (bench.py's case) | 3559 | 3445 | **650 ms** |
+| page 500, 50, `sort=-name` | 3455 | 3562 | **658 ms** |
+| page 1, 500, `sort=name` | 3509 | 3598 | **748 ms** |
+| 5000-row page, `sort=name`, keys=handle | 3481 | 3706 | **1366 ms** |
+| **53k-row page**, `sort=name`, keys=handle | 3996 | 4361 | 8943 ms ⚠ |
+| 53k-row page, `sort=gramps_id` (code unchanged) | 5278 | 8810 | 8625 ms |
+
+**5.3x faster for any normal page, and 5.5x faster than SQLite today.**
+Order parity (`results/sortparity.txt`): the **full 53,658-person order**
+for `name`, `-name` and `name,-change` is identical between master,
+raw-name-sort and SQLite, and `bench2.py parity` (counts plus the I0511
+profile) is OK. 58 new tests (`tests/test_sort_raw_name.py`) cover 16
+edge-case names: empty parts, prefixes, connectors including `-`,
+patronymics, the built-in `sort_as` values (default, FN, FNLN, LNFNP, and
+the inactive PTFN), active, inactive and unknown custom formats, a changed
+tree default, and non-ASCII. The names run under both the built-in and
+custom tree formats, and the example tree is sorted with and without
+`RestrictedDb`.
+
+**Known regression, caused by the existing paged path, not by this patch.**
+A single page that holds *all* 53k people gets slower (4.4 → 8.9 s). The
+paged path (`base.py:658-670`) fetches each object of the page with its own
+`get_person_from_handle` query. Upstream master already behaves this way
+for its SQL-paged `sort=gramps_id` (8.8 s on PG versus 5.3 s on SQLite,
+last row of the table). This patch only routes `sort=name` onto the same
+path. The fix belongs there: read the page with `get_raw_person_data_many`
+(the `future_gramps/raw_data_many.py` backport) rather than one query per
+handle. The frontend pages at 20-100 rows, so this only hits API clients
+that ask for everything in one page.
+
+**Risk: low-medium.** `raw_sorted_name` calls `NameDisplay._gen_cooked_func`
+(protected API) and shares Gramps' class-level `format_funcs` cache, as
+`format_str` does. If Gramps changes the internals of its name formatting,
+the parity tests fail rather than the order changing silently.
+**SQLite: yes, equally** (the same ~2.9 s of Python is saved).
+**Owner: webapi**, plus a core bug report for `raw_sorted_name`.
 
 ### 5. Undo DB URL is formatted by hand (undo-url) — impact: correctness, effort: trivial
 
@@ -276,7 +331,8 @@ query language.
 | perf/tree-open | 20760fb | 3463 passed, 0 failed |
 | perf/read-cache | e9896b4 | 3452 passed, 0 failed |
 | perf/combined | 533bae4 | 3469 passed, 0 failed |
-| perf/undo-url | 4a396f2 | 4 new tests; full suite not run yet |
+| perf/undo-url | 4a396f2 | 3450 passed, 0 failed |
+| perf/raw-name-sort | db31349 | 3504 passed, 0 failed (58 new) |
 
 ## Relation to the July 2026 spec (`preserve/aaron-july-2026-perf`)
 
@@ -291,7 +347,10 @@ cherry-picked.
 
 ## Suggested order of adoption
 
-1. write-path (biggest win, smallest diff). 2. undo-url (bug fix).
-3. read-cache. 4. tree-open. 5. raw name sort (next prototype).
+1. write-path (biggest win, smallest diff). 2. raw-name-sort (5x on the
+people list, both backends, webapi-only). 3. undo-url (bug fix).
+4. read-cache. 5. tree-open. 6. Next prototype: batch-read the objects of a
+paged list (`base.py:658-670`) with `get_raw_person_data_many`. That fixes
+finding 4's 53k-row-page regression and upstream's existing `gramps_id` one.
 Each core-owned piece should eventually become a Gramps PR, after Aaron's
 OK.
