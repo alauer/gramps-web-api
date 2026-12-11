@@ -114,11 +114,26 @@ def serialized_metadata(db: DbGeneric) -> dict[str, Any]:
     return {key: to_metadata(value) for key, value in metadata_to_save(db)}
 
 
+def gender_stats_are_loaded(db: DbGeneric) -> bool:
+    """Whether the gender statistics were read, see `fast_load`.
+
+    If they never were, nothing can have changed them.
+    """
+    loaded = getattr(db, "webapi_gender_stats_loaded", None)
+    return True if loaded is None else loaded()
+
+
+def remember_gender_stats(db: DbGeneric, stats) -> None:
+    """Remember the gender statistics as stored in the database."""
+    # a shallow copy suffices: the values are immutable tuples
+    setattr(db, SAVED_GENDER_STATS, dict(stats.stats))
+
+
 def remember_saved_state(db: DbGeneric) -> None:
     """Remember the metadata and gender statistics as stored in the database."""
     setattr(db, SAVED_METADATA, serialized_metadata(db))
-    # a shallow copy suffices: the values are immutable tuples
-    setattr(db, SAVED_GENDER_STATS, dict(db.genderStats.stats))
+    if gender_stats_are_loaded(db):
+        remember_gender_stats(db, db.genderStats)
 
 
 def load(self, directory, *args, **kwargs):
@@ -155,7 +170,7 @@ def changed_gender_stats(
     return changed, removed
 
 
-def _tree_scope(db: DbGeneric) -> tuple[str, list[Any]]:
+def tree_scope(db: DbGeneric) -> tuple[str, list[Any]]:
     """Return the SQL condition and parameters that scope rows to the tree.
 
     `SharedPostgreSQL` keeps all trees in the same tables, keyed by `treeid`,
@@ -176,7 +191,7 @@ def write_gender_stats_delta(
     name can have several rows, and the DB-API wrappers don't expose the
     row count an upsert-by-UPDATE would need.
     """
-    scope_sql, scope_params = _tree_scope(db)
+    scope_sql, scope_params = tree_scope(db)
     treeid_column = ", treeid" if scope_params else ""
     treeid_mark = ", ?" if scope_params else ""
     for name in list(changed) + removed:
@@ -221,6 +236,8 @@ def delta_is_cheaper(db: DbGeneric, changed: dict, removed: list) -> bool:
 def _gender_stats_plan(db: DbGeneric) -> tuple[dict, list, bool]:
     """Return (changed names, removed names, whether to rewrite everything)."""
     if not db.has_changed:
+        return {}, [], False
+    if not gender_stats_are_loaded(db):
         return {}, [], False
     if not has_known_gender_stats_table(db):
         return {}, [], True

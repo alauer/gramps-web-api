@@ -31,7 +31,7 @@ move into Gramps core unchanged.
 See https://gramps.discourse.group/t/proposal-process-for-upstreaming-web-api-improvements-into-gramps-core/9940
 """
 
-from . import alive, metadata_writes, raw_data_many, relationship
+from . import alive, fast_load, metadata_writes, raw_data_many, relationship
 
 
 def apply_patches() -> None:
@@ -44,3 +44,6 @@ def apply_patches() -> None:
     raw_data_many.apply_patch()
     # not proposed to Gramps core yet (lab prototype, perf/write-path)
     metadata_writes.apply_patch()
+    # not proposed to Gramps core yet (lab prototype, perf/tree-open);
+    # wraps the load() of metadata_writes, so must come after it
+    fast_load.apply_patch()

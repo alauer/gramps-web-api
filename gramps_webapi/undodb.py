@@ -23,7 +23,9 @@
 
 from __future__ import annotations
 
+import os
 import pickle
+import threading
 from collections import defaultdict
 from contextlib import contextmanager
 from time import time_ns
@@ -81,6 +83,54 @@ def string_to_data_or_list(string: str):
     if isinstance(unserialized, list):
         return unserialized
     return DataDict(unserialized)
+
+
+# Engines for server databases, shared within a process. Gramps Web API
+# opens the tree, and with it the undo DB, on every request; a new engine
+# each time meant a new connection and `create_all`'s catalog queries on
+# every write (~17 ms on the lab's PostgreSQL). SQLite engines aren't
+# shared: a file engine is cheap, and a test can delete and recreate a file
+# under the same name.
+_shared_engines: dict[str, Any] = {}
+_shared_engines_lock = threading.Lock()
+# keys (see _shared_schema_key) of shared engines whose undo tables exist
+_initialized_shared_schemas: set[str | None] = set()
+
+
+def _is_shared_engine(engine) -> bool:
+    return engine.dialect.name != "sqlite"
+
+
+def _shared_schema_key(engine) -> str | None:
+    """Key of a shared engine's undo tables; None for engines not shared."""
+    if not _is_shared_engine(engine):
+        return None
+    # repr hides the password
+    return f"{os.getpid()}|{engine.url!r}"
+
+
+def _engine_for(dburl: str):
+    """Return the engine for a URL, shared within the process for servers."""
+    if dburl.startswith("sqlite"):
+        return create_engine(dburl, pool_pre_ping=True)
+    # keyed by process too: gunicorn --preload forks workers, which must not
+    # share the parent's pooled sockets
+    key = f"{os.getpid()}|{dburl}"
+    with _shared_engines_lock:
+        engine = _shared_engines.get(key)
+        if engine is None:
+            engine = create_engine(dburl, pool_pre_ping=True)
+            _shared_engines[key] = engine
+        return engine
+
+
+def dispose_shared_engines() -> None:
+    """Close the pooled connections of the shared engines, e.g. after fork."""
+    with _shared_engines_lock:
+        for engine in _shared_engines.values():
+            engine.dispose()
+        _shared_engines.clear()
+        _initialized_shared_schemas.clear()
 
 
 class Base(DeclarativeBase):
@@ -321,7 +371,10 @@ class DbUndoSQL(DbUndo):
         self._last_id: int | None = None
         # verify pooled connections on checkout, as idle ones can be dropped
         # server-side between operations on this engine
-        self.engine = create_engine(dburl, pool_pre_ping=True)
+        self.engine = _engine_for(dburl)
+        self._schema_initialized = _shared_schema_key(self.engine) in (
+            _initialized_shared_schemas
+        )
 
     @contextmanager
     def session_scope(self):
@@ -373,6 +426,8 @@ class DbUndoSQL(DbUndo):
                     )
                 )
         self._schema_initialized = True
+        if _is_shared_engine(self.engine):
+            _initialized_shared_schemas.add(_shared_schema_key(self.engine))
 
     def _make_connection_id(self) -> int:
         """Insert a row into the connection table."""
@@ -386,6 +441,9 @@ class DbUndoSQL(DbUndo):
 
     def close(self) -> None:
         """Close the backing storage."""
+        if _is_shared_engine(self.engine):
+            # shared by every tree open in this process; its pool stays
+            return
         self.engine.dispose()
 
     @staticmethod
