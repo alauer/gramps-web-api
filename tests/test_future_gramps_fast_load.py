@@ -19,6 +19,7 @@
 
 """Tests for gramps_webapi.future_gramps.fast_load."""
 
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -54,16 +55,18 @@ class _StatementLog:
         self.statements: list[str] = []
 
     def __enter__(self):
-        from gramps.plugins.db.dbapi import sqlite
-
-        original = sqlite.Connection.execute
+        # the plugin manager loads the SQLite backend as its own module, so
+        # patch the Connection class of the module that backend came from
+        backend_module = sys.modules[type(make_database("sqlite")).__module__]
+        connection_class = backend_module.Connection
+        original = connection_class.execute
         log = self.statements
 
         def execute(conn, sql, *args, **kwargs):
             log.append(sql)
             return original(conn, sql, *args, **kwargs)
 
-        self._patch = patch.object(sqlite.Connection, "execute", execute)
+        self._patch = patch.object(connection_class, "execute", execute)
         self._patch.start()
         return self
 
