@@ -50,6 +50,7 @@ from gramps.gen.plug import BasePluginManager
 from gramps.gen.user import UserBase
 from gramps.gen.utils.config import get_researcher
 from gramps.gen.utils.configmanager import ConfigManager
+from sqlalchemy.engine import URL
 
 from .undodb import DbUndoSQLWeb
 
@@ -155,6 +156,31 @@ def get_postgres_credentials(directory, username, password):
     return dbkwargs
 
 
+def postgres_undo_url(dbargs: dict, username, password):
+    """Return the SQLAlchemy URL of the undo DB in a tree's PostgreSQL database.
+
+    Built with `URL.create`, which escapes the password, unlike a formatted
+    string: one containing `@`, `/`, `:` or `#` broke the URL. A host that
+    is a directory (a Unix socket) or a missing port must not appear in the
+    authority either, so the host goes into the query, as libpq expects.
+    """
+    host = dbargs.get("host") or None
+    port = dbargs.get("port") or None
+    query = {}
+    if host and host.startswith("/"):
+        query["host"] = host
+        host = None
+    return URL.create(
+        "postgresql+psycopg2",
+        username=username or None,
+        password=password or None,
+        host=host,
+        port=int(port) if port else None,
+        database=dbargs.get("dbname") or None,
+        query=query,
+    )
+
+
 def register_plugins(
     dbstate: DbState | None = None, uistate=None, rescan: bool = False
 ) -> None:
@@ -224,7 +250,9 @@ class WebDbSessionManager:
                 dburl = f"sqlite:///{db.undolog}"
             elif dbid in ["postgresql", "sharedpostgresql"]:
                 dbargs = get_postgres_credentials(filename, username, password)
-                dburl = f"postgresql+psycopg2://{username}:{password}@{dbargs['host']}:{dbargs['port']}/{dbargs['dbname']}"
+                dburl = postgres_undo_url(dbargs, username, password).render_as_string(
+                    hide_password=False
+                )
             if dbid == "sharedpostgresql":
                 tree_id = db.dbapi.treeid
             else:
