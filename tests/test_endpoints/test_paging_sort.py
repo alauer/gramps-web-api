@@ -28,9 +28,8 @@ are broken by handle rather than by the default sort order.
 import unittest
 from unittest.mock import patch
 
-from gramps.gen.errors import HandleError
+from gramps.plugins.db.dbapi.dbapi import DBAPI
 
-from gramps_webapi.api.resources.base import GrampsObjectResourceHelper
 from gramps_webapi.auth.const import ROLE_GUEST, ROLE_OWNER
 
 from . import BASE_URL, get_test_client
@@ -149,15 +148,13 @@ class TestPagingSort(unittest.TestCase):
         # different keys, so the request below is not served from the cache
         rv = self._get(url.replace("keys=handle", "keys=handle,change"), header)
         handles = [obj["handle"] for obj in rv.json]
-        original = GrampsObjectResourceHelper.get_object_from_handle
+        # the page is read with one batch read, which leaves out handles of
+        # objects that no longer exist
+        original = DBAPI._get_raw_data_many
 
-        def get_object_from_handle(resource, handle):
-            if handle == handles[0]:
-                raise HandleError(f"Handle {handle} not found")
-            return original(resource, handle)
+        def get_raw_data_many(db, obj_key, wanted):
+            return original(db, obj_key, [h for h in wanted if h != handles[0]])
 
-        with patch.object(
-            GrampsObjectResourceHelper, "get_object_from_handle", get_object_from_handle
-        ):
+        with patch.object(DBAPI, "_get_raw_data_many", get_raw_data_many):
             rv = self._get(url, header)
         self.assertEqual([obj["handle"] for obj in rv.json], handles[1:])
