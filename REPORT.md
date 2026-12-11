@@ -24,9 +24,9 @@ request. Three prototypes remove most of that:
 | families page 50 | 40.3 | 40.8 | 40.6 | 40.5 | **24.3** | 40.2 | **24.6** ms |
 | all 53k people, handles only | 3654 | 3789 | 3799 | 3943 | 3896 | 3726 | 3781 ms |
 | filter: I0511's ancestors | 224 | 506 | 464 | 485 | 481 | **315** | **312** ms |
-| filter: one surname (HasNameOf, full scan) | 2372³ | 6041³ | 6169³ | 6127³ | see `final2` | | |
-| **note write p50 (4 readers running)** | **48** | 541 | 536 | **66** | | | see `final2` |
-| note write p95 | 53 | 556 | 559 | **88** | | | |
+| filter: one surname (HasNameOf, full scan) | 2372³ | 6041³ | 6169³ | 6127³ | — | — | 6285 ms |
+| **note write p50 (4 readers running)** | **48** | 541 | 536 | **66** | — | — | **28** ms |
+| note write p95 | 53 | 556 | 559 | **88** | — | — | **51** ms |
 
 ¹ `perf/tree-open` is stacked on `perf/write-path`. ² `perf/combined` is
 tree-open plus read-cache. ³ From the earlier runs (`base-1505`,
@@ -34,11 +34,12 @@ tree-open plus read-cache. ³ From the earlier runs (`base-1505`,
 that is now fixed. `final2` re-runs A / master / write-path / combined; see
 *Final bench* below.
 
-Headline results: **writes are 8.1x faster (536 → 66 ms) and within 1.4x of
-SQLite. A single-person profile is 2.6x faster (26 → 10 ms) and now faster
-than SQLite on the same box. The full I0511 profile is 2.1x faster
-(91 → 44 ms).** Parity holds: object counts and the full I0511 profile JSON
-are byte-identical between master and every prototype.
+Headline results: **writes are 19x faster (542 → 28 ms combined; 64 ms with
+write-path alone), now faster than SQLite's 46 ms. A single-person profile
+is 2.6x faster (26 → 10 ms), also faster than SQLite. The full I0511
+profile is 2.2x faster (96 → 43 ms).** Parity holds: object counts and the
+full I0511 profile JSON are byte-identical between master and every
+prototype.
 
 ## Method
 
@@ -244,9 +245,27 @@ in round trips and Python, not in the planner or I/O.
 
 ## Final bench
 
-See the table at the top (7-way run, `results/final.txt`) and
-`results/final2.txt` for the re-run with full write numbers. Writes for
-each branch were also measured in `results/write-path.txt`.
+`results/final2.txt`: one clean run, all four columns in the same run,
+bench.py's measurements, medians.
+
+| measurement | A: SQLite 3.26 | PG master | PG write-path | PG combined |
+|---|---|---|---|---|
+| person profile (30 random) | 11.5 | 26.4 | 26.4 | **10.1** ms |
+| I0511 full profile | 34.9 | 95.6 | 89.5 | **43.2** ms |
+| people page 50, `sort=name` | 3428 | 3590 | 3600 | 3483 ms |
+| families page 50 | 39.9 | 40.7 | 40.2 | **24.3** ms |
+| all 53k people, handles only | 3887 | 3747 | 3823 | 3699 ms |
+| filter: I0511's ancestors | 225 | 502 | 460 | **317** ms |
+| filter: one surname (full scan) | 2351 | 6006 | 5998 | 6285 ms |
+| **write p50 / p95 (4 readers)** | 46 / 50 | 542 / 559 | **64 / 73** | **28 / 51** ms |
+| read p50 / p95 during writes | 15 / 19 | 37 / 52 | 38 / 54 | **15 / 18** ms |
+
+B (PG 3.26.0, production code) is the same as PG master within noise; see
+the 7-way table at the top. The full-scan surname filter is unchanged: it
+is bound by Python deserializing 53k people in Gramps' filter engine
+(finding 4's cost, in a different code path). The next lever there is
+pushing the rule into SQL, as `object_query.py` already does for its own
+query language.
 
 ## Test results (lab image, `tools/testrun.sh`, pytest -n 8, PG tests enabled)
 
