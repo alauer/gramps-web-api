@@ -200,3 +200,21 @@ See the card comments for the tables. In short:
 - **pytest:** combined-v2 with PG 3546 passed / 0 failed; combined-v2 on SQLite 3507 passed / 23
   skipped (PG-only) / 0 failed.
 - **Rebase onto upstream master:** 0 conflicts. Upstream hasn't moved since 7af6fc6 (v3.27.0).
+
+## 8. Concurrency run (lab, combined-v2 on PG, `reg/regconc.py`)
+
+The run used 8 writers shaped like Genie (14.8 % POST /notes, 85.2 % GET + PUT /media note_list) and 8 readers (profile, I0511 full profile, people page sort=name, families page, metadata, media). It ran for **600 s** against 4 gunicorn workers.
+
+| metric | value |
+|---|---|
+| HTTP errors | **0** (3733 POST 201, 2415 PUT 200, 21285 GET media 200, 19343 reads 200) |
+| write throughput | **614 writes/min** |
+| read throughput | 1933 reads/min |
+| PUT media p50 / p95 | 220 / 397 ms |
+| POST note p50 / p95 | 171 / 349 ms |
+| reads (all) p50 / p95 | 184 / 730 ms |
+| notes lost / phantom | **0 / 0** (3733 posted, all 3733 in PG) |
+| attachments lost / duplicate | **0 / 0** (2415 PUTs over 300 media) |
+| undo-log transactions | 6148, which is exactly the 6148 successful writes |
+| metadata rows / distinct settings | 39 / 39 |
+| gender_stats vs recount from `person` | 6 rows differ **before and after** the run (no change). The run wrote notes and media only, so this is pre-existing drift in the restored tree. Explaining it needs a follow-up check against the SQLite source. It is **not** caused by the patches. |
