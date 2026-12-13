@@ -45,7 +45,9 @@ services:
       GRAMPSWEB_POSTGRES_PORT: ${GRAMPS_PG_PORT:-5432}
       GRAMPSWEB_POSTGRES_USER: ${GRAMPS_PG_TREE_USER:-gramps_tree}
       GRAMPSWEB_POSTGRES_PASSWORD: ${GRAMPS_TREE_DB_PASSWORD:?tree db password (1Password)}
-      GRAMPSWEB_POSTGRES_DB: ${GRAMPS_PG_TREE_DB:-gramps_tree}
+      # No database-name variable on purpose: Gramps Web has no such setting. The existing tree's
+      # database is named only in pgtree/<id>/settings.ini (dbname='gramps'), and new
+      # SharedPostgreSQL trees are hard-coded to the database `gramps` (dbloader + addon).
       # Full-text search index, separate database
       GRAMPSWEB_SEARCH_INDEX_DB_URI: ${GRAMPSWEB_SEARCH_INDEX_DB_URI_PG:?postgresql+psycopg2://user:pass@host:5432/db}
       # Stable ordering of set-valued API lists across restarts
