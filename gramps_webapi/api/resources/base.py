@@ -29,7 +29,7 @@ from gramps.gen.db.base import DbReadBase
 from gramps.gen.errors import HandleError
 from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
 from gramps.gen.utils.grampslocale import GrampsLocale
-from marshmallow import Schema
+from marshmallow import Schema, post_load
 from webargs import fields, validate
 
 from gramps_webapi.types import ResponseReturnValue
@@ -76,6 +76,9 @@ from .util import (
 )
 
 T = TypeVar("T", bound=GrampsObject)
+
+# items per page when a list request names a page but no page size
+DEFAULT_PAGESIZE = 20
 
 
 class GrampsObjectResourceHelper(GrampsJSONEncoder):
@@ -498,13 +501,17 @@ class GrampsObjectsQueryArgs(DateFormatQueryArgs):
         load_default=0,
         validate=validate.Range(min=1),
         metadata={
-            "description": "Page number of the result subset to return. If omitted, all results are returned."
+            "description": "Page number of the result subset to return. If omitted together with `pagesize`, all results are returned; if only `pagesize` is given, the first page is returned."
         },
     )
+    # No load_default: post_load must see whether the client sent a pagesize.
+    # The default is applied there and documented via metadata for OpenAPI.
     pagesize = fields.Integer(
-        load_default=20,
         validate=validate.Range(min=1),
-        metadata={"description": "Number of items per page when pagination is active."},
+        metadata={
+            "default": DEFAULT_PAGESIZE,
+            "description": "Number of items per page. Without `page`, selects the first page.",
+        },
     )
     precision = fields.Integer(
         load_default=3,
@@ -581,6 +588,23 @@ class GrampsObjectsQueryArgs(DateFormatQueryArgs):
             "description": "Format string for name display (see gramps.gen.display.name for syntax)."
         },
     )
+
+    @post_load
+    def select_first_page_for_bare_pagesize(self, data: dict, **kwargs) -> dict:
+        """Treat `pagesize` without `page` as a request for the first page.
+
+        Why: `page` defaults to 0 ("everything"), so `?pagesize=1` used to be
+        silently ignored and returned the whole table. On a 53k-person tree
+        that is 81 MB of JSON and ~10-40 s, on every backend. A client that
+        names a page size clearly wants a page. Clients that want everything
+        either omit both parameters (unchanged) or send a pagesize larger than
+        the table, and page 1 of that is still the whole table.
+        """
+        if "pagesize" not in data:
+            data["pagesize"] = DEFAULT_PAGESIZE
+        elif data["page"] == 0:
+            data["page"] = 1
+        return data
 
 
 class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
