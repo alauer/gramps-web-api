@@ -200,6 +200,31 @@ See the card comments for the tables. In short:
 - **pytest:** combined-v2 with PG 3546 passed / 0 failed; combined-v2 on SQLite 3507 passed / 23
   skipped (PG-only) / 0 failed.
 - **Rebase onto upstream master:** 0 conflicts. Upstream hasn't moved since 7af6fc6 (v3.27.0).
+- **Exports (same restored dump on both sides, `reg/regexport*.py`):** 11 format × option pairs, every
+  one **identical**:
+  - `.gramps` default/public/nolivingnames: raw byte-identical, 247/241/245 MB.
+  - CSV and vCard: raw byte-identical.
+  - GEDCOM 5.5.1 and GEDCOM 7 (default/public/nolivingnames): identical once the HEAD record's own
+    volatile lines are masked. Those are `1 DATE`, `2 TIME` and, for 5.5.1 only, `1 FILE <export dir>/<uuid4>.ged`
+    (the server's random temp file name). Nothing outside HEAD is masked.
+  - `POST /exporters/gramps/file` then `GET …/processed/<file>`: identical.
+- **Importers and `/objects/delete/` (`reg/regwrite2.py`):** both sides imported Gramps' bundled
+  `data.gramps` and `sample.ged`, deleted all repositories, then undid all three.
+  - Status codes, row counts and every table were **identical with handles masked**.
+  - Exact bytes differ only because the importers mint random handles (`importxml` sets `replace_import_handle`
+    on a non-empty tree; GEDCOM always does).
+  - **Gotcha, on master too:** undo does not remove imported objects. The import transactions are recorded with
+    no change rows, so 102 people etc. stay after "undo". Import into an empty PG tree once, and don't
+    count on undo for it.
+- **Remaining routes (`reg/regrest.py`, pristine data):** 82/82 steps identical.
+  - `POST /<type>/query/` for all 10 types: select, where, order, count and `after` cursor.
+  - Custom filters: POST, PUT, use, DELETE.
+  - `PUT /media/<h>/file`, DELETE on people/events/places/sources, name-group 400s, `/`, swagger.
+  - Then undo; every object table was restored on both sides.
+- **Media files (`reg/regmedia.py`):** 68/68 identical, on synthetic files at the stored paths of
+  8 real records (file, download, thumbnails, crops, tiles, face detection, media ZIP archive members).
+- **Endpoint × method matrix:** `regression/endpoint-matrix.md`. It covers all 228 route × method entries
+  (the same set on both branches), with a reason for every "differs" and every "not run".
 
 ## 8. Concurrency run (lab, combined-v2 on PG, `reg/regconc.py`)
 
@@ -217,4 +242,4 @@ The run used 8 writers shaped like Genie (14.8 % POST /notes, 85.2 % GET + PUT /
 | attachments lost / duplicate | **0 / 0** (2415 PUTs over 300 media) |
 | undo-log transactions | 6148, which is exactly the 6148 successful writes |
 | metadata rows / distinct settings | 39 / 39 |
-| gender_stats vs recount from `person` | 6 rows differ **before and after** the run (no change). The run wrote notes and media only, so this is pre-existing drift in the restored tree. Explaining it needs a follow-up check against the SQLite source. It is **not** caused by the patches. |
+| gender_stats vs recount from `person` | 6 rows differed before and after the run (no change from the load). **Explained:** the run started from `reg_v2` *after* the write+undo test, and undoing a person add does not uncount `gender_stats` (core Gramps, identical on master). That left the harness's own test names behind. On a freshly restored dump the recount gives **0 rows**. Not caused by the patches, and not drift in the real tree. |
