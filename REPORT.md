@@ -701,3 +701,135 @@ The 9 bench2 measurements (`bench2.py bench 5110 5115 5116 5117`):
   - A core-side `gc.freeze()` or a batch-friendly constructor could speed
     up every whole-table read.
   - This is left here as a note, per the no-upstream rule.
+
+## Follow-up: `GET /people/?pagesize=1` takes ~42 s on every backend (card t_a2657860)
+
+### Root cause (webapi): `pagesize` without `page` is ignored, so the whole table is returned
+
+`/api/people/?pagesize=1` returns **all 53,658 people** (80,954,706 B of JSON,
+`X-Total-Count 53658`). That is why it costs the same on SQLite, master PG and
+combined-v2: the time goes to Python serialisation, not to the database.
+
+- `api/resources/base.py:497-508` (master 7af6fc6): `page` defaults to `0`
+  ("If omitted, all results are returned"). `pagesize` defaults to 20, but it
+  only applies "when pagination is active".
+- `base.py:628`: the paged path runs only when `page > 0`. Otherwise
+  `:694-698` loads every object, `:706` sorts them all, `:710` skips the
+  slice, and `:714-719` serialises all of them.
+- All of this is webapi code. Gramps core and the addon only do what they're
+  asked.
+
+**Evidence** (tachikoma-1, in-container: `tools/phasetime.py`, cProfile via
+`reqprof.py`, and `sqlcount.py`):
+
+| | master 5110 | combined-v2 5117 |
+|---|---|---|
+| `?pagesize=1`, in-process total | 9.2-9.4 s | 9.0-9.4 s |
+| … `emit.response` (81 MB of JSON) | 5.9 s | 5.9 s |
+| … load + sort (`_iter_objects`, `data_to_object`) | 3.3-3.5 s | 3.2-3.5 s |
+| SQL statements / server time | 48 / 173 ms (one `SELECT handle, json_data FROM person` is 167 ms) | same shape |
+| `?pagesize=1&page=1` | 72 ms, 945 B | 55-70 ms, 945 B |
+
+- cProfile: `emit.extract_objects` makes 4.7M recursive calls and 42M
+  `isinstance` calls. The DB is under 2% of the request.
+- The "unsorted default" hypothesis is **rejected**: `page=1` with no sort
+  uses `gramps_id`, which is paged in SQL and takes 55-75 ms.
+
+**What the frontend sends** (gramps-web @ e7c4f01):
+- List views always send `page`: `GrampsjsViewObjectsBase.js:1036`, with
+  `pagesize=24` and default `sort=-change`.
+- The only bare-`pagesize` request is `/api/tags/?pagesize=500` (`tags.js:21`,
+  `GrampsjsViewAdminSettings.js:1180`).
+- So the UI never hits the slow path. API clients and scripts do, for example
+  CUTOVER §6's `?pagesize=20&profile=all`, which took 18.6 min.
+
+### Fix: `perf/default-page`, 2 commits on master, merged into `perf/combined-v3`
+
+**402707d: a bare `pagesize` means page 1.** A `post_load` on
+`GrampsObjectsQueryArgs` sets `page=1` when `pagesize` comes without `page`.
+- `pagesize` loses its `load_default`, so the hook can tell whether the client
+  sent it.
+- 20 is applied in the hook and still advertised in OpenAPI
+  (`metadata.default`); `openapi.json` shows `default: 20` as before.
+- Sending neither `page` nor `pagesize` still returns everything.
+
+**c7e4a96: a table-sized bare `pagesize` stays unpaged.** If the implied page
+holds the whole visible table (`get_number_of_<objects>() <= pagesize`), it is
+served on the unpaged path.
+- Why: in the first round, `?keys=handle&pagesize=60000` (bench2's "all 53k
+  people, handles only") went from 4.1 s to 9.0 s on default-page. Page 1 of
+  it is the whole table, and master's paged path reads that one object at a
+  time.
+- The count is only taken when the page was implied.
+
+**combined-v3** is v2 82bcf2d plus `--no-ff` merges of default-page.
+- The one conflict was two constant blocks added at the same spot; both were
+  kept.
+- The v3-vs-v2 `gramps_webapi/` diff is the same as default-page vs master.
+- v2 itself is untouched.
+
+### Numbers (lab PG, warm, median, in ms unless stated; `tools/defaultpage.py`, `results/t_a2-defaultpage.txt`)
+
+| request | master 5110 | default-page 5118 | combined-v2 5117 | combined-v3 5119 |
+|---|---|---|---|---|
+| **`/api/people/?pagesize=1`** | 9815 ms, 81 MB, 53658 items | **81 ms**, 945 B, 1 item | 9386 ms, 81 MB | **54 ms**, 945 B, 1 item |
+| `/api/people/?pagesize=20` | 9719 | **75** | 9742 | **54** |
+| `/api/people/?pagesize=1&page=1` | 71 | 69 | 52 | 50 |
+| `?pagesize=50&page=1&sort=name` | 3628 | 3516 | 638 | 634 |
+| FE people p1/24, `sort=-change` (default) | 93 | 92 | 69 | 69 |
+| FE people p1/24, `sort=name` | 3592 | 3346 | 644 | 646 |
+| FE families / events / notes p1/24 `-change` | 101 / 106 / 46 | 99 / 102 / 44 | 63 / 68 / 26 | 64 / 69 / 25 |
+| FE tags `?pagesize=500` (no page) | 27 | 26 | 9 | 9 |
+| no page, no pagesize, `keys=handle` | 3887 | 3716 | 3895 | 3919 |
+
+- The card's request is about 120x faster on default-page and 170x faster on
+  combined-v3.
+- The UI's default request (page 1 of 24, `-change`) was never slow, and it
+  is unchanged.
+- `pagebench` and `bigpage` after c7e4a96 (`results/t_a2-pagebench.txt`,
+  `t_a2-bigpage.txt`): "people 53k, no page (iter path)" is 3960 / **3738** /
+  4060 / 3803 ms. Every other row is within ±10% of its base (master for 5118,
+  v2 for 5119).
+
+### Parity
+
+- `bench2 parity 5110 5118 5117 5119`: **PARITY OK**. Counts and the full
+  I0511 profile (34786 B) are identical.
+- `tools/pageparity.py` (new), run as 5110→5118 and 5117→5119:
+  - **56 unchanged URLs are byte-identical**, including `X-Total-Count`. They
+    cover all 10 classes: no page and no pagesize, a huge pagesize, explicit
+    pages with and without sort, `sort=name`, `dates`, `gramps_id` and
+    `/metadata/`. One of them returns 422 on both sides.
+  - **22 bare-pagesize URLs equal their explicit `page=1` twin** on the
+    reference: `pagesize=1`, `pagesize=20&sort=-change`, `sort=name` and
+    `rules`.
+  - Both runs: **PAGEPARITY OK**.
+
+### pytest (lab image, `testrun.sh`, `-n 8`, PG tests enabled)
+
+- default-page @ c7e4a96: **3453 passed, 0 failed, 0 skipped**.
+- combined-v3 @ 951d43f: **3553 passed, 0 failed, 0 skipped** (v2's 3546 plus
+  7 new).
+- The new `tests/test_endpoints/test_pagesize_without_page.py` was RED on the
+  master image (11 subtests failed) and is GREEN after the fix.
+
+### Behaviour change and risk
+
+- **This is an API contract change.** `?pagesize=N` without `page` used to
+  return everything; now it returns N items.
+  - A client that relied on a small `pagesize` returning everything now gets
+    one page. `X-Total-Count` still holds the full total, so it can tell, and
+    page on.
+  - The frontend always sends `page`, and its tags request uses 500, so it is
+    unaffected.
+- **"Covers the table" costs one count**, and only for an implied page. On a
+  `RestrictedDb` (guest) that count is the visible-handle set, which the list
+  builds anyway.
+- **Not changed:** `/transactions/history/` and `/search/`, which already
+  default to `page=1`, and `/users/`, timelines and other list schemas that
+  keep "no page = all".
+
+### Ownership
+
+- Webapi only (`api/resources/base.py`).
+- Not reported upstream, per the hard rules.
