@@ -3,6 +3,7 @@ name: unit tests
 on:
   push:
   pull_request:
+  workflow_call:   # palace-image.yml gates the image push on these exact jobs
 
 jobs:
   typecheck:

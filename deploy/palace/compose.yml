@@ -1,0 +1,85 @@
+# Gramps Web (Palace) -- production stack definition. SOURCE OF TRUTH for Portainer stack "gramps-web".
+#
+# Everything site-specific or secret comes from the stack's environment (Portainer: Stacks ->
+# gramps-web -> Environment variables). Nothing secret belongs in this file; the repo is public.
+# Required variables are marked :? and the stack refuses to start without them.
+# See deploy/palace/RUNBOOK.md for the variable list, deploy, upgrade and rollback.
+#
+# IMAGE: always pin by digest. The digest comes from the "palace image" workflow run's summary
+# (or `docker buildx imagetools inspect ghcr.io/alauer/gramps-web-api:sha-<commit>`).
+x-image: &image ghcr.io/alauer/gramps-web-api@${GRAMPSWEB_IMAGE_DIGEST:?pin the palace image digest (sha256:...)}
+
+services:
+  grampsweb: &grampsweb
+    image: *image
+    container_name: grampsweb
+    restart: always
+    networks:
+      - homelab
+    ports:
+      - "5000"
+    environment:
+      PUID: ${PUID}
+      PGID: ${PGID}
+      UMASK: ${UMASK}
+      TZ: ${TIMEZONE}
+      GRAMPSWEB_BASE_URL: https://${GRAMPS_DOMAIN:?public hostname, e.g. gramps.example.org}
+      # 4-core NAS: the image default is 8 workers; 2 keeps RAM/swap sane
+      GUNICORN_NUM_WORKERS: "2"
+      GRAMPSWEB_CELERY_CONFIG__broker_url: ${GRAMPS_REDIS_URL:?redis://host:6379/db}
+      GRAMPSWEB_CELERY_CONFIG__result_backend: ${GRAMPS_REDIS_URL}
+      GRAMPSWEB_RATELIMIT_STORAGE_URI: ${GRAMPS_REDIS_URL}
+      GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_TYPE: RedisCache
+      GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_REDIS_HOST: ${GRAMPS_REDIS_HOST:?redis host}
+      GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_REDIS_PORT: ${GRAMPS_REDIS_PORT:-6379}
+      GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_REDIS_DB: ${GRAMPS_REDIS_DB:?redis db number}
+      GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_DEFAULT_TIMEOUT: 86400
+      # Family tree on PostgreSQL via the SharedPostgreSQL addon (tree dir: database.txt=sharedpostgresql)
+      GRAMPSWEB_NEW_DB_BACKEND: postgresql
+      GRAMPSWEB_TREE: gramps
+      GRAMPSWEB_MEDIA_PREFIX_TREE: "true"
+      GRAMPSWEB_POSTGRES_HOST: ${GRAMPS_PG_HOST:?postgres host}
+      GRAMPSWEB_POSTGRES_PORT: ${GRAMPS_PG_PORT:-5432}
+      GRAMPSWEB_POSTGRES_USER: ${GRAMPS_PG_TREE_USER:-gramps_tree}
+      GRAMPSWEB_POSTGRES_PASSWORD: ${GRAMPS_TREE_DB_PASSWORD:?tree db password (1Password)}
+      GRAMPSWEB_POSTGRES_DB: ${GRAMPS_PG_TREE_DB:-gramps_tree}
+      # Full-text search index, separate database
+      GRAMPSWEB_SEARCH_INDEX_DB_URI: ${GRAMPSWEB_SEARCH_INDEX_DB_URI_PG:?postgresql+psycopg2://user:pass@host:5432/db}
+      # Stable ordering of set-valued API lists across restarts
+      PYTHONHASHSEED: "0"
+    volumes:
+      - ${GRAMPS_DATA_DIR:?host data dir}/users:/app/users
+      - ${GRAMPS_DATA_DIR}/index:/app/indexdir
+      - ${GRAMPS_DATA_DIR}/thumbnailcache:/app/thumbnail_cache
+      - ${GRAMPS_DATA_DIR}/media:/app/media
+      - ${GRAMPS_DATA_DIR}/cache:/app/cache
+      - ${GRAMPS_DATA_DIR}/secret:/app/secret
+      - ${GRAMPS_DATA_DIR}/config:/app/config
+      # PostgreSQL tree dir (same tree-dir id as the old SQLite tree; users + media link to it)
+      - ${GRAMPS_DATA_DIR}/pgtree:/root/.gramps/grampsdb
+      - gramps_tmp:/tmp
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.gramps-secure.rule=Host(`${GRAMPS_DOMAIN}`)
+      - traefik.http.routers.gramps-secure.entrypoints=websecure
+      - traefik.http.routers.gramps-secure.tls.certresolver=letsencrypt
+      - com.centurylinklabs.watchtower.enable=false
+
+  grampsweb_celery:
+    <<: *grampsweb
+    ports: []
+    container_name: grampsweb_celery
+    depends_on:
+      - grampsweb
+    command: celery -A gramps_webapi.celery worker --loglevel=INFO --concurrency=2
+    labels:
+      - traefik.enable=false
+      - com.centurylinklabs.watchtower.enable=false
+
+volumes:
+  gramps_tmp:
+
+networks:
+  homelab:
+    name: homelab
+    external: true

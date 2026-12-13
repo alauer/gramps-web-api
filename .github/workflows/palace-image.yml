@@ -1,0 +1,126 @@
+name: palace image
+
+# Builds the Palace production image and pushes it to GHCR.
+#   ghcr.io/alauer/gramps-web-api:sha-<full git sha>   immutable, what the stack pins (by digest)
+#   ghcr.io/alauer/gramps-web-api:palace               moving pointer to the latest build of palace/main
+#   ghcr.io/alauer/gramps-web-api:<tag>                for git tags palace-v*
+# Pull requests build (to prove the Dockerfile) but never push.
+# The image is only pushed after the full unit-test workflow's jobs (typecheck + build matrix)
+# have passed for the same commit: see the `tests` job below.
+
+on:
+  push:
+    branches: [palace/main]
+    tags: ["palace-v*"]
+  pull_request:
+    branches: [palace/main]
+  workflow_dispatch:
+
+concurrency:
+  group: palace-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  tests:
+    # Reuse the repo's own test workflow so the image gate is exactly the CI gate.
+    uses: ./.github/workflows/test.yml
+
+  image:
+    needs: tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write        # push to GHCR
+      id-token: write        # keyless provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read package version
+        id: ver
+        run: |
+          v=$(python3 -c "import re;print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('gramps_webapi/_version.py').read()).group(1))")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,format=long,prefix=sha-
+            type=raw,value=palace,enable=${{ github.ref == 'refs/heads/palace/main' }}
+            type=ref,event=tag
+            type=ref,event=pr
+
+      - name: Build (and push unless PR)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/palace/Dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            EXPECTED_VERSION=${{ steps.ver.outputs.version }}
+            GIT_SHA=${{ github.sha }}
+            BUILD_DATE=${{ steps.ver.outputs.build_date }}
+          provenance: ${{ github.event_name == 'pull_request' && 'false' || 'mode=max' }}
+          sbom: ${{ github.event_name != 'pull_request' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the image
+        # Must import the fork's package (not the base image's), and run the user-DB migrations
+        # from the fork's source exactly as the entrypoint does.
+        env:
+          REF: ${{ github.event_name == 'pull_request' && fromJSON(steps.meta.outputs.json).tags[0] || format('{0}@{1}', env.IMAGE, steps.build.outputs.digest) }}
+          WANT: ${{ steps.ver.outputs.version }}
+        run: |
+          docker run --rm --entrypoint sh "$REF" -c \
+            'cd / && python3 -c "import gramps_webapi._version as v; print(v.__version__)"' | tee /tmp/v
+          test "$(tail -1 /tmp/v)" = "$WANT"
+          docker run --rm -e GRAMPSWEB_SECRET_KEY=ci-smoke -e GRAMPSWEB_TREE=ci --entrypoint sh "$REF" -c \
+            'cd /app/src-palace && python3 -m gramps_webapi --config /app/config/config.cfg user migrate && echo migrate-ok'
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        if: github.event_name != 'pull_request'
+        run: |
+          {
+            echo "### Palace image pushed"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| commit | \`${{ github.sha }}\` |"
+            echo "| version | \`${{ steps.ver.outputs.version }}\` |"
+            echo "| digest | \`${{ steps.build.outputs.digest }}\` |"
+            echo "| pin this | \`${{ env.IMAGE }}@${{ steps.build.outputs.digest }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
