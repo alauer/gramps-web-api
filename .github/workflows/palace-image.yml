@@ -85,8 +85,8 @@ jobs:
             EXPECTED_VERSION=${{ steps.ver.outputs.version }}
             GIT_SHA=${{ github.sha }}
             BUILD_DATE=${{ steps.ver.outputs.build_date }}
-          provenance: mode=max
-          sbom: true
+          provenance: ${{ github.event_name == 'pull_request' && 'false' || 'mode=max' }}
+          sbom: ${{ github.event_name != 'pull_request' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
