@@ -37,7 +37,7 @@ services:
       # Family tree on PostgreSQL via the SharedPostgreSQL addon (tree dir: database.txt=sharedpostgresql)
       GRAMPSWEB_NEW_DB_BACKEND: postgresql
       GRAMPSWEB_TREE: gramps
-      GRAMPSWEB_MEDIA_PREFIX_TREE: "True"
+      GRAMPSWEB_MEDIA_PREFIX_TREE: "true"
       GRAMPSWEB_POSTGRES_HOST: ${GRAMPS_PG_HOST:?postgres host}
       GRAMPSWEB_POSTGRES_PORT: ${GRAMPS_PG_PORT:-5432}
       GRAMPSWEB_POSTGRES_USER: ${GRAMPS_PG_TREE_USER:-gramps_tree}
@@ -81,4 +81,5 @@ volumes:
 
 networks:
   homelab:
+    name: homelab
     external: true
