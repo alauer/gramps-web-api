@@ -63,4 +63,5 @@ def apply_patch(db_class: type) -> None:
     inherited, because the inherited DBAPI one would read unscoped.
     """
     if "_get_raw_data_many" not in vars(db_class):
-        db_class._get_raw_data_many = shared_get_raw_data_many
+        # setattr: the hook is added to a class the type checker sees without it
+        setattr(db_class, "_get_raw_data_many", shared_get_raw_data_many)

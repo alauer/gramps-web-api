@@ -71,7 +71,10 @@ class RawDataCache:
         cached = self._json.get(key, _MISSING)
         if cached is not _MISSING:
             self.hits += 1
-            return None if cached is None else DataDict(orjson.loads(cached))
+            if cached is None:
+                return None
+            assert isinstance(cached, bytes)  # narrows the sentinel-typed .get() for mypy
+            return DataDict(orjson.loads(cached))
         self.misses += 1
         data = read_raw(obj_key, handle)
         if len(self._json) < self.max_objects:
