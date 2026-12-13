@@ -34,8 +34,11 @@ services:
       GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_REDIS_PORT: ${GRAMPS_REDIS_PORT:-6379}
       GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_REDIS_DB: ${GRAMPS_REDIS_DB:?redis db number}
       GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_DEFAULT_TIMEOUT: 86400
-      # Family tree on PostgreSQL via the SharedPostgreSQL addon (tree dir: database.txt=sharedpostgresql)
-      GRAMPSWEB_NEW_DB_BACKEND: postgresql
+      # Family tree on PostgreSQL via the SharedPostgreSQL addon. The backend of the EXISTING tree comes
+      # from its tree dir (pgtree/<id>/database.txt = sharedpostgresql), not from config.
+      # GRAMPSWEB_NEW_DB_BACKEND is deliberately unset: it is only read when creating a NEW tree (multi-tree
+      # mode; single-tree answers 405), and the old value `postgresql` would create the deprecated plain
+      # PostgreSQL backend. Set it to `sharedpostgresql` only as part of a rehearsed multi-tree switch.
       GRAMPSWEB_TREE: gramps
       GRAMPSWEB_MEDIA_PREFIX_TREE: "true"
       GRAMPSWEB_POSTGRES_HOST: ${GRAMPS_PG_HOST:?postgres host}
