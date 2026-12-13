@@ -689,17 +689,24 @@ class GrampsObjectsQueryArgs(DateFormatQueryArgs):
         that is 81 MB of JSON and ~10-40 s, on every backend. A client that
         names a page size clearly wants a page. Clients that want everything
         either omit both parameters (unchanged) or send a pagesize larger than
-        the table, and page 1 of that is still the whole table.
+        the table; `GrampsObjectsResource` keeps serving those unpaged.
         """
         if "pagesize" not in data:
             data["pagesize"] = DEFAULT_PAGESIZE
         elif data["page"] == 0:
             data["page"] = 1
+            data["page_implied"] = True
         return data
 
 
 class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
     """Resource for multiple objects."""
+
+    def _page_covers_table(self, pagesize: int) -> bool:
+        """Whether one page of `pagesize` objects holds the whole (visible) table."""
+        objects_name = GRAMPS_OBJECT_PLURAL[self.gramps_class_name]
+        count_method = self.db_handle.method("get_number_of_%s", objects_name)
+        return count_method is not None and pagesize >= count_method()
 
     @api_blueprint.response(200, Schema(many=True))
     @api_blueprint.arguments(GrampsObjectsQueryArgs, location="query")
@@ -740,6 +747,11 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
 
         # if a single page is requested and no filtering is needed, try to sort
         # the handles without loading all objects to memory
+        if args.get("page_implied") and self._page_covers_table(args["pagesize"]):
+            # `?pagesize=<huge>` is how clients ask for everything; the paged
+            # path reads such a page one object at a time (2x slower on 53k
+            # people), so serve it unpaged, exactly as before the fix
+            args["page"] = 0
         if args["page"] > 0 and not (
             "filter" in args
             or "rules" in args

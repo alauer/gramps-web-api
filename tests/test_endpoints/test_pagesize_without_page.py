@@ -20,6 +20,10 @@
 """Tests for `pagesize` without `page` on the object list endpoints."""
 
 import unittest
+from unittest.mock import patch
+
+from gramps_webapi.api.resources.sort import page_handles_in_sql
+from gramps_webapi.auth.const import ROLE_GUEST
 
 from . import BASE_URL, get_object_count, get_test_client
 from .util import fetch_header
@@ -114,3 +118,38 @@ class TestPagesizeWithoutPage(unittest.TestCase):
         # THEN it is served as before (the hook only fills in a missing page):
         everything = self._get("people/?keys=handle&sort=gramps_id").json
         self.assertEqual(rv.json, everything[2:4])
+
+    def test_get_people_with_pagesize_covering_table_and_no_page_skips_paged_path(
+        self,
+    ):
+        # GIVEN a pagesize that covers the whole table, and no page,
+        total = get_object_count("people")
+        path = f"people/?keys=handle&pagesize={total}"
+
+        # WHEN it is requested while the paged path is being watched,
+        with patch(
+            "gramps_webapi.api.resources.base.page_handles_in_sql",
+            wraps=page_handles_in_sql,
+        ) as paged_path:
+            rv = self._get(path)
+
+        # THEN it is served by the unpaged path, as before the fix: page 1
+        # would be the whole table anyway, and the paged path's one-by-one
+        # reads are much slower for a whole table:
+        paged_path.assert_not_called()
+        self.assertEqual(len(rv.json), total)
+
+    def test_get_people_as_guest_with_pagesize_and_no_page_returns_first_page(self):
+        # GIVEN a guest, who reads through the restricted database,
+        guest = fetch_header(self.client, role=ROLE_GUEST)
+        rv = self.client.get(f"{BASE_URL}/people/?keys=handle", headers=guest)
+        visible = len(rv.json)
+        self.assertGreater(visible, 1)
+
+        # WHEN pagesize=1 is sent without page,
+        rv = self.client.get(f"{BASE_URL}/people/?keys=handle&pagesize=1", headers=guest)
+
+        # THEN one person comes back, and the total counts only visible people:
+        self.assertEqual(rv.status_code, 200)
+        self.assertEqual(len(rv.json), 1)
+        self.assertEqual(rv.headers["X-Total-Count"], str(visible))
