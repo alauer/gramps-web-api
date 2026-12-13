@@ -187,6 +187,13 @@ directory during the cutover; make a new tree directory for PG.**
 - `gender_stats` and name groups aren't restored by undo, and neither is the researcher. That's core
   behaviour, the same on master.
 - The `perf/undo-url` fix (password escaping, Unix socket) isn't included. See section 2.
+- **Check & repair (`POST /api/trees/-/repair`, the admin UI's "Repair tree") takes ~32–35 min on this
+  tree, and runs as one PG transaction.** It's safe on combined-v2, and it behaves exactly as on master
+  (section 9). But with `GUNICORN_TIMEOUT: "300"` and *no* celery, gunicorn kills the worker after 5 min.
+  The repair then rolls back completely: no data changes, the UI shows a 500 error, and the write lock is
+  released. **Run celery in production** (section 2 already sets it). The task then runs in the worker
+  with no HTTP timeout, and the UI polls `/api/tasks/<id>`. Don't raise `GUNICORN_TIMEOUT` to 3600 just
+  for this.
 
 ## 7. Regression results (lab, master 7af6fc6 vs combined-v2 82bcf2d, both on PG)
 
@@ -243,3 +250,52 @@ The run used 8 writers shaped like Genie (14.8 % POST /notes, 85.2 % GET + PUT /
 | undo-log transactions | 6148, which is exactly the 6148 successful writes |
 | metadata rows / distinct settings | 39 / 39 |
 | gender_stats vs recount from `person` | 6 rows differed before and after the run (no change from the load). **Explained:** the run started from `reg_v2` *after* the write+undo test, and undoing a person add does not uncount `gender_stats` (core Gramps, identical on master). That left the harness's own test names behind. On a freshly restored dump the recount gives **0 rows**. Not caused by the patches, and not drift in the real tree. |
+
+## 9. Check & repair (`POST /api/trees/-/repair`), lab, card t_e8f40338
+
+The two sides ran **one at a time** on a freshly restored dump (`reg/regrepair.py`, 2 h client timeout,
+in-request, `GUNICORN_TIMEOUT=3600`). PG activity was sampled every 5 s.
+
+| | master 7af6fc6 | combined-v2 82bcf2d |
+|---|---|---|
+| status / body | 201 `{"message":"","num_errors":0}` | 201 `{"message":"","num_errors":0}` |
+| duration | 2069.5 s | 1919.2 s |
+| undo log | 1 txn, `Check Integrity`, first/last NULL, 0 change rows | the same |
+| object + side tables | unchanged, and A==B (all 14 tables, incl. `reference`, `gender_stats`, metadata) | unchanged |
+| task_tree row | `succeeded`, lock released | `succeeded`, lock released |
+| PG backends | 1, a single transaction of 2067 s | 1, a single transaction of 1919 s |
+
+**The earlier "master wrote a txn, v2 none" was a harness artefact.** `regtail.py` calls A, then B. The
+client timed out on A after 1800 s, and the exception ended the run, so **B was never called**. v2's
+users DB has no `check_repair_database` row from that run. Master's call kept running server-side and
+committed its txn at 1979 s.
+
+**Why the empty txn (both sides, core behaviour):** `check_database` wraps everything in
+`DbTxn("Check Integrity", batch=True)`. Batch txns don't record change rows, so the undo DB always
+logs one row with no changes. It can be undone, and undoing it is a no-op. That makes it
+indistinguishable from a no-op repair in `/transactions/history/`.
+
+**Where the time goes** (both sides, from the samples): about 7 min reading all 370k citations, about
+2 min reading events, about 15–16 min in `check_*_references`/`check_backlinks` (one prepared by-handle
+lookup per object), about 2 min in tag/media passes, and about **2.7 min rebuilding the whole
+`reference` table**. The rebuild is unconditional on SharedPostgreSQL: the addon's `transaction_commit`
+calls `reindex_reference_map()` for every batch txn. pg_stat shows 1,541,338 rows deleted and
+re-inserted on both sides, and the content stays identical. Even a clean tree pays for it.
+
+**Where combined-v2's write path differs, and why it doesn't matter here:** `metadata_writes`
+replaces `_set_all_metadata` on close. Master rewrote all 38 metadata settings and the whole
+`gender_stats` table (5,566 rows deleted and re-inserted). v2 wrote 1 setting and no `gender_stats`
+rows. The stored content is identical either way (semantic metadata digest and `gender_stats` md5 A==B).
+The undo DB's shared engine changes how connections are pooled, but not what is written: it is the same
+single `transactions` row.
+
+**Killed mid-run (v2, 240 s in, the state any `GUNICORN_TIMEOUT` < ~35 min produces):**
+
+| signal | client sees | tables | undo log | PG | task lock |
+|---|---|---|---|---|---|
+| SIGABRT (gunicorn timeout) | 500 | unchanged | nothing | backend gone, rolled back | row `failed`, lock released at once |
+| SIGKILL (OOM, restart) | connection reset | unchanged | nothing | backend gone, rolled back | row stays `running` with the write lock until reaped (`TASK_HEARTBEAT_TIMEOUT` 300 s, then `lost`); meanwhile another repair gets 409 `task_locked`, but normal edits still work |
+
+**Verdict: safe on combined-v2/PG.** The behaviour matches master's, the repair is atomic, and an
+interrupted repair leaves no partial state. The caveats are operational, not correctness issues; see
+section 6.
