@@ -36,8 +36,8 @@ from flask_jwt_extended import get_jwt_identity
 from marshmallow import Schema
 from webargs import fields, validate
 
-from ...auth.const import PERM_EDIT_OBJ, PERM_VIEW_PRIVATE
-from ..auth import has_permissions
+from ...auth.const import PERM_EXPORT_TREE, PERM_VIEW_PRIVATE
+from ..auth import has_permissions, require_permissions
 from ..blueprint import api_blueprint
 from ..export import get_exporters, prepare_options, run_export
 from ..tasks import AsyncResult, export_db, make_task_response, run_task
@@ -213,6 +213,8 @@ class ExporterFileResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(ExporterFileQueryArgs, location="query")
     def post(self, args: Dict, extension: str) -> ResponseReturnValue:
         """Create the export."""
+        # before loading plugins, so a refused request costs nothing
+        require_permissions([PERM_EXPORT_TREE])
         get_db_handle()  # to load plugins
         exporters = get_exporters(extension)
         if not exporters:
@@ -236,6 +238,7 @@ class ExporterFileResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(ExporterFileQueryArgs, location="query")
     def get(self, args: Dict, extension: str) -> ResponseReturnValue:
         """Get export file."""
+        require_permissions([PERM_EXPORT_TREE])
         db_handle = get_db_handle()
         exporters = get_exporters(extension)
         if not exporters:
@@ -259,6 +262,9 @@ class ExporterFileResultResource(ProtectedResource, GrampsJSONEncoder):
 
     def get(self, extension: str, filename: str) -> ResponseReturnValue:
         """Get the processed file."""
+        # the file is a full copy of the tree, so downloading it needs the
+        # same permission as creating it, even with a guessed or leaked name
+        require_permissions([PERM_EXPORT_TREE])
         export_path = current_app.config.get("EXPORT_DIR")
         assert export_path is not None, "EXPORT_DIR not set"  # mypy
 

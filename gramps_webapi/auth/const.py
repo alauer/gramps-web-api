@@ -68,6 +68,7 @@ PERM_EDIT_TREE = "EditTree"
 PERM_REPAIR_TREE = "RepairTree"
 PERM_UPGRADE_TREE_SCHEMA = "UpgradeSchema"
 PERM_EDIT_TREE_MIN_ROLE_AI = "EditTreeMinRoleAI"
+PERM_EXPORT_TREE = "ExportTree"
 
 # permission to use chat
 PERM_USE_CHAT = "UseChat"
@@ -112,6 +113,9 @@ PERMISSIONS[ROLE_OWNER] = PERMISSIONS[ROLE_EDITOR] | {
     PERM_UPGRADE_TREE_SCHEMA,
     PERM_EDIT_TREE_MIN_ROLE_AI,
     PERM_DEL_OBJ_BATCH,
+    # A full export holds the whole tree in memory for minutes, so like
+    # backups (which are exports too) it is for owners, not every member.
+    PERM_EXPORT_TREE,
 }
 
 PERMISSIONS[ROLE_ADMIN] = PERMISSIONS[ROLE_OWNER] | {
