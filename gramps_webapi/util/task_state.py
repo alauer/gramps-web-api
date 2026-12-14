@@ -36,6 +36,7 @@ never commit the caller's pending changes and work from any thread.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -57,19 +58,27 @@ logger = logging.getLogger(__name__)
 
 # Lock keys. A task dispatched with a key is exclusive per tree and key.
 # Rejecting keys answer a second dispatch with 409; coalescing keys fold it
-# into the active task, which then runs once more.
+# into the active task, which then runs once more; joining keys hand back
+# the active task, which already does what was asked.
 LOCK_WRITE = "write"
 LOCK_SEARCH_INDEX = "search-index"
 LOCK_SEARCH_INDEX_INCREMENTAL = "search-index-incremental"
 # creating a backup doesn't write, but runs one database snapshot at a time
 LOCK_BACKUP = "backup"
 LOCK_MEDIA_USAGE = "media-usage"
+# one export per tree and identical request: a client retrying an export
+# that outlived its timeout joins it instead of starting another one
+LOCK_EXPORT = "export"
 COALESCING_LOCKS = frozenset(
     {
         LOCK_SEARCH_INDEX_INCREMENTAL,
         LOCK_MEDIA_USAGE,
     }
 )
+# the key is completed with a fingerprint of the task's arguments (see
+# lock_key_for), so that only identical requests join
+JOINING_LOCKS = frozenset({LOCK_EXPORT})
+_FINGERPRINT_LENGTH = 32
 
 QUEUED = "queued"
 RUNNING = "running"
@@ -161,6 +170,31 @@ def reap(tree: str | None) -> None:
     )
 
 
+def lock_key_for(lock_key: str | None, name: str, kwargs: dict) -> str | None:
+    """Return the key a task dispatched with `kwargs` locks.
+
+    A joining key is completed with a fingerprint of the task and all its
+    arguments, so a dispatch only joins a task that does exactly what it
+    asked for, for the same user. An export of a restricted view must never
+    be served the file of a full one, and since downloading an export
+    deletes the file, two users can't share one.
+    """
+    if lock_key not in JOINING_LOCKS:
+        return lock_key
+    serialized = json.dumps(
+        {"task": name, "kwargs": kwargs}, sort_keys=True, default=str
+    ).encode()
+    fingerprint = hashlib.sha256(serialized).hexdigest()[:_FINGERPRINT_LENGTH]
+    return f"{lock_key}:{fingerprint}"
+
+
+def lock_kind(lock_key: str | None) -> str | None:
+    """Return the declared key of a lock, without any fingerprint."""
+    if lock_key is None:
+        return None
+    return lock_key.split(":", 1)[0]
+
+
 def acquire(
     task_id: str, name: str, tree: str | None, user_id: str | None, lock_key: str | None
 ) -> str | None:
@@ -168,8 +202,10 @@ def acquire(
 
     Returns None if the task was recorded and must be dispatched. With a
     coalescing key held by another task, returns that task's ID instead: it
-    will run once more, so there is nothing to dispatch. With a rejecting key
-    held by another task, raises TaskLocked.
+    will run once more, so there is nothing to dispatch. With a joining key
+    held by another task, returns that task's ID too: it is doing the same
+    work already. With a rejecting key held by another task, raises
+    TaskLocked.
     """
     engine = user_db.engine
     insert = sa.insert(_table).values(
@@ -200,7 +236,10 @@ def acquire(
             )
         if holder is None:
             continue
-        if lock_key not in COALESCING_LOCKS:
+        kind = lock_kind(lock_key)
+        if kind in JOINING_LOCKS:
+            return holder
+        if kind not in COALESCING_LOCKS:
             raise TaskLocked(holder)
         if _update(
             engine,

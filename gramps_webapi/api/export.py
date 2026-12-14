@@ -26,7 +26,8 @@ from __future__ import annotations
 import mimetypes
 import os
 import uuid
-from typing import Callable, Dict, Optional
+from contextlib import contextmanager
+from typing import Callable, ContextManager, Dict, Generator, Optional
 
 import gramps_gedcom7
 from celery import Task
@@ -45,8 +46,10 @@ from gramps.gen.proxy import (
 from gramps.gen.user import User
 
 from ..const import DISABLED_EXPORTERS
+from .access import RestrictedDb
+from .readahead import readahead
 from .resources.util import truncate_import_report
-from .snapshot import consistent_read
+from .snapshot import consistent_read, takes_snapshot
 from .util import UserTaskProgress, abort_with_message, get_locale_for_language
 
 _ = glocale.translation.gettext
@@ -68,6 +71,15 @@ GEDCOM7_EXPORTER = {
     "extension": GEDCOM7_EXTENSION,
     "module": "gramps_gedcom7",
 }
+
+# Exporters that read ahead in batches (see `readahead`). The XML exporter
+# reads every class as one walk in sorted order, so every batched row is
+# used. GEDCOM 5.5.1, CSV, vCard, GeneWeb and WFT mostly follow references
+# (GEDCOM sorts by Gramps ID), which now and then looks like a walk: each
+# false start reads and decodes a window of rows nobody asked for. On the
+# Dec 14 lab tree that made GEDCOM 1.6x and CSV 4.5x slower, so they keep
+# their one-row reads.
+READAHEAD_EXTENSIONS = frozenset({"gramps"})
 
 # mimetypes.init()
 
@@ -322,7 +334,7 @@ def run_export(
             else:
                 user = User()
             try:
-                with consistent_read(db_handle) as snapshot_db:
+                with _export_snapshot(db_handle, extension) as snapshot_db:
                     result = export_function(snapshot_db, file_path, user, options)
             except HandleError:
                 # skipping the reference would silently write an incomplete file
@@ -336,6 +348,46 @@ def run_export(
                 abort_with_message(500, "Export function failed")
             return file_name, "." + extension, []
     abort_with_message(404, "Exporter not found")  # exporter not found
+
+
+@contextmanager
+def _snapshot_reading_ahead(
+    db_handle: DbReadBase,
+) -> Generator[DbReadBase, None, None]:
+    """Yield a snapshot of a base database that reads whole-class walks in
+    batches (see `readahead`).
+
+    Without a snapshot, a window could serve objects older than a one-row
+    read would, so other backends read as before.
+    """
+    with consistent_read(db_handle) as snapshot_db:
+        if not takes_snapshot(db_handle):
+            yield snapshot_db
+            return
+        with readahead(snapshot_db):
+            yield snapshot_db
+
+
+def _export_snapshot(
+    db_handle: DbReadBase, extension: str
+) -> ContextManager[DbReadBase]:
+    """Return the snapshot a plugin exporter reads from, reading ahead only
+    for the exporters in `READAHEAD_EXTENSIONS`."""
+    if extension not in READAHEAD_EXTENSIONS:
+        return consistent_read(db_handle)
+    return _readahead_snapshot(db_handle)
+
+
+def _readahead_snapshot(db_handle: DbReadBase) -> ContextManager[DbReadBase]:
+    """Return a snapshot that reads whole-class walks in batches.
+
+    The readahead goes on the base database, under any `RestrictedDb`, since
+    that's where the one-row reads happen: the policy still decides on every
+    object, whichever way it was read.
+    """
+    if isinstance(db_handle, RestrictedDb):
+        return db_handle.restricted_context(_snapshot_reading_ahead)
+    return _snapshot_reading_ahead(db_handle)
 
 
 def run_gedcom7_export(

@@ -61,11 +61,20 @@ def consistent_read(db_handle: DbReadBase) -> Generator[DbReadBase, None, None]:
     if is_sqlite(db_handle):
         with _sqlite_snapshot(db_handle) as snapshot_db:
             yield snapshot_db
-    elif type(db_handle).__name__ == SHARED_POSTGRES_CLASS_NAME:
+    elif _is_shared_postgresql(db_handle):
         with _repeatable_read_transaction(db_handle):
             yield db_handle
     else:
         yield db_handle
+
+
+def takes_snapshot(db_handle: DbReadBase) -> bool:
+    """Whether `consistent_read` reads a base database from a snapshot."""
+    return is_sqlite(db_handle) or _is_shared_postgresql(db_handle)
+
+
+def _is_shared_postgresql(db_handle: DbReadBase) -> bool:
+    return type(db_handle).__name__ == SHARED_POSTGRES_CLASS_NAME
 
 
 @contextmanager
