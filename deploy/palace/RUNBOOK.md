@@ -131,11 +131,15 @@ Gotchas:
 - Clients must send `page` with `pagesize`. Without it, the API returns the whole table, which can take minutes.
 - Never let Watchtower update this stack (it's labelled off). Updates go through §1–§2 only.
 
-## 7. Switching to multi-tree mode (NOT YET APPLIED: rehearsed only, waiting for Aaron's go)
+## 7. Multi-tree mode (APPLIED 2026-12-14)
 
-**Status:** prod is single-tree (`GRAMPSWEB_TREE: gramps`). These steps were rehearsed on 2026-12-14
-in a lab on a copy of prod (same image digest, same ParadeDB image, prod users DB and tree dir); see
-`~/.hermes/projects/gramps/2026-12-14-db-rename-multitree-rehearsal.md`. Don't apply them without a go.
+**Status:** prod runs multi-tree (`GRAMPSWEB_TREE: "*"`, `GRAMPSWEB_NEW_DB_BACKEND: sharedpostgresql`) since
+2026-12-14, with one tree. The steps below were rehearsed first in a lab on a copy of prod (same image digest,
+same ParadeDB image, prod users DB and tree dir); see `~/.hermes/projects/gramps/2026-12-14-db-rename-multitree-rehearsal.md`.
+They stay here as the procedure for rebuilding the stack from scratch.
+
+**Rollback to single-tree:** redeploy with `GRAMPSWEB_TREE: gramps` and without `NEW_DB_BACKEND`. Trees
+created meanwhile stay in the DB and `pgtree/` but become unreachable until multi-tree is back.
 
 **What it buys:** `POST /api/trees/` creates more family trees on the same server. Each new tree
 lands in the same PostgreSQL database `gramps` under its own `treeid`, with its own users, media
