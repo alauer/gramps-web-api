@@ -36,8 +36,10 @@ named `gramps`, and the user must be allowed to create tables in it).
 `SharedPostgreSQL` addon.
 """
 
+import gzip
 import io
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -60,8 +62,12 @@ from gramps.gen.lib import (
     PlaceName,
     Surname,
 )
+from gramps.gen.user import User
+from gramps.plugins.export.exportxml import export_data as export_xml
 
+from gramps_webapi.api import export
 from gramps_webapi.api.cache import get_db_last_change_timestamp
+from gramps_webapi.api.readahead import reads_in_batches
 from gramps_webapi.api.resources import base
 from gramps_webapi.api.resources.util import (
     add_family_update_refs,
@@ -609,6 +615,48 @@ class TestSharedPostgreSQLIsolation(unittest.TestCase):
                     if class_name == "Note":
                         text = found[handle]["text"]["string"]
                         self.assertEqual(text, f"Note of {label}")
+            finally:
+                db.close()
+
+    def test_export_readahead(self):
+        """An export reads its own tree in batches, with the same result."""
+        for dbmgr, label, other in (
+            (self.dbmgr_a, "Alpha", "Beta"),
+            (self.dbmgr_b, "Beta", "Alpha"),
+        ):
+            db = dbmgr.get_db().db
+            try:
+                self.assertTrue(reads_in_batches(db))
+                exports = {}
+                for use_readahead in (False, True):
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        path = os.path.join(tmpdir, "export.gramps")
+                        context = (
+                            export._export_snapshot(db)
+                            if use_readahead
+                            else consistent_read(db)
+                        )
+                        with context as snapshot_db:
+                            with patch.object(
+                                db.dbapi, "execute", wraps=db.dbapi.execute
+                            ) as execute:
+                                self.assertTrue(
+                                    export_xml(snapshot_db, path, User(), None)
+                                )
+                        with gzip.open(path) as f:
+                            exports[use_readahead] = (
+                                re.sub(rb'<created date="[^"]*"', b"", f.read()),
+                                execute.call_count,
+                            )
+                (stock, stock_calls), (batched, batched_calls) = (
+                    exports[False],
+                    exports[True],
+                )
+                self.assertEqual(batched, stock)
+                self.assertIn(f"{label}ville".encode(), batched)
+                self.assertNotIn(f"{other}ville".encode(), batched)
+                self.assertLess(batched_calls, stock_calls)
+                self.assertNotIn("_get_raw_data", vars(db))
             finally:
                 db.close()
 
