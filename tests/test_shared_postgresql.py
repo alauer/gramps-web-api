@@ -63,7 +63,6 @@ from gramps.gen.lib import (
     Surname,
 )
 from gramps.gen.user import User
-from gramps.plugins.export.exportxml import export_data as export_xml
 
 from gramps_webapi.api import export
 from gramps_webapi.api.cache import get_db_last_change_timestamp
@@ -620,6 +619,12 @@ class TestSharedPostgreSQLIsolation(unittest.TestCase):
 
     def test_export_readahead(self):
         """An export reads its own tree in batches, with the same result."""
+        # Imported here, not at module level: the exporter pulls in Gtk, and
+        # Gtk loaded at collection time (test_dry_run imports this module)
+        # binds the system FreeType/HarfBuzz before Pillow's bundled copies,
+        # which breaks Pillow's text layout for test_ocr in the same worker.
+        from gramps.plugins.export.exportxml import export_data as export_xml
+
         for dbmgr, label, other in (
             (self.dbmgr_a, "Alpha", "Beta"),
             (self.dbmgr_b, "Beta", "Alpha"),
