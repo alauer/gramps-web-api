@@ -26,7 +26,7 @@ import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Union
 
 import sqlalchemy as sa
 from celery import Task, shared_task
@@ -46,13 +46,17 @@ from ..const import GRAMPS_OBJECT_PLURAL
 from ..i18n import get_translation
 from ..undodb import migrate as migrate_undodb
 from ..util.task_state import (
+    JOINING_LOCKS,
     LOCK_BACKUP,
+    LOCK_EXPORT,
     LOCK_MEDIA_USAGE,
     LOCK_SEARCH_INDEX,
     LOCK_SEARCH_INDEX_INCREMENTAL,
     LOCK_WRITE,
     TaskLocked,
     acquire,
+    lock_key_for,
+    lock_kind,
     mark_failed,
     progress_reporter,
     run_tracked,
@@ -145,6 +149,16 @@ def _purge_expired_task_rows() -> None:
     user_db.session.commit()
 
 
+def _abort_locked(holder_id: str) -> NoReturn:
+    """Abort with 409, referring to the task that holds the lock."""
+    abort_with_message(
+        HTTPStatus.CONFLICT,
+        "Another task is already running on this tree",
+        error_type="task_locked",
+        extra={"task": task_reference(AsyncResult(holder_id))},
+    )
+
+
 def _acquire(
     task_id: str, task: Task, lock_key: str | None, kwargs: dict
 ) -> str | None:
@@ -157,12 +171,7 @@ def _acquire(
         _purge_expired_task_rows()
         return acquire(task_id, task.name, tree, kwargs.get("user_id"), lock_key)
     except TaskLocked as exc:
-        abort_with_message(
-            HTTPStatus.CONFLICT,
-            "Another task is already running on this tree",
-            error_type="task_locked",
-            extra={"task": task_reference(AsyncResult(exc.holder_id))},
-        )
+        _abort_locked(exc.holder_id)
     except sa.exc.SQLAlchemyError:
         user_db.session.rollback()
         if lock_key is not None:
@@ -186,16 +195,21 @@ def run_task(task: Task, **kwargs) -> Union[AsyncResult, Any]:
 
     A task declared with a ``lock_key`` is exclusive per tree and key (see
     util/task_state.py): a second dispatch aborts with 409 or, for a
-    coalescing key, is folded into the active task. The result then refers to
-    the active task, or is None when running without a queue. Dry runs don't
-    change the tree, so they never lock.
+    coalescing or joining key, is folded into the active task. The result
+    then refers to the active task, or is None when running without a
+    queue. Dry runs don't change the tree, so they never lock.
     """
     lock_key = None if kwargs.get("dry_run") else getattr(task, "lock_key", None)
+    lock_key = lock_key_for(lock_key, task.name, kwargs)
     if not current_app.config["CELERY_CONFIG"]:
         task_id = None
         if lock_key is not None:
             task_id = str(uuid.uuid4())
-            if _acquire(task_id, task, lock_key, kwargs) is not None:
+            holder_id = _acquire(task_id, task, lock_key, kwargs)
+            if holder_id is not None:
+                if lock_kind(lock_key) in JOINING_LOCKS:
+                    # without a queue, there's no task the caller could follow
+                    _abort_locked(holder_id)
                 return None
         with current_app.app_context():
             try:
@@ -694,7 +708,7 @@ def restore_backup_archive(
     return result
 
 
-@shared_task(bind=True)
+@shared_task(bind=True, lock_key=LOCK_EXPORT)
 def export_db(
     self, tree: str, user_id: str, extension: str, options: Dict, view_private: bool
 ) -> dict[str, str | list[str]]:
