@@ -305,7 +305,7 @@ def _export(db_handle, extension, tmpdir, use_readahead):
     path = os.path.join(directory, f"export.{extension}")
     options = ExportOptions()
     context = (
-        export._export_snapshot(db_handle)
+        export._readahead_snapshot(db_handle)
         if use_readahead
         else export.consistent_read(db_handle)
     )
@@ -368,3 +368,26 @@ def test_export_with_readahead_needs_few_single_reads(db):
     assert reader is not None
     assert reader.batches > 0
     assert reader.single_reads * 50 < reader.window_reads, vars(reader)
+
+
+@pytest.mark.parametrize("extension", ["ged", "csv", "vcf", "gw", "wft"])
+def test_export_snapshot_for_reference_following_exporter_reads_one_row_at_a_time(
+    db, extension
+):
+    # GIVEN an exporter that mostly follows references, where a readahead
+    # reads windows of rows it never serves:
+    assert extension not in export.READAHEAD_EXTENSIONS
+
+    # WHEN the snapshot for its export is taken,
+    with export._export_snapshot(db, extension) as snapshot_db:
+        # THEN the backend's own one-row read is left in place:
+        assert "_get_raw_data" not in vars(snapshot_db)
+
+
+def test_export_snapshot_for_xml_reads_ahead(db):
+    # GIVEN the XML exporter, which walks every class in sorted order,
+    # WHEN the snapshot for its export is taken,
+    with export._export_snapshot(db, "gramps") as snapshot_db:
+        # THEN reads go through a readahead:
+        assert isinstance(vars(snapshot_db)["_get_raw_data"].__self__, Readahead)
+    assert "_get_raw_data" not in vars(db)

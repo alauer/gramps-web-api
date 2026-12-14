@@ -34,6 +34,11 @@ order, a repeated read) falls through to the backend's own one-row read.
 Only use it on a snapshot (`snapshot.consistent_read`): the handle lists and
 the batches must come from the same state of the tree, or a window could
 serve an object that changed after it was read.
+
+It pays off only for exporters that mostly walk: the reads of one that
+mostly follows references sometimes look like a walk for two steps, and
+each such false start reads a window it hardly uses (see
+`export.READAHEAD_EXTENSIONS`).
 """
 
 from __future__ import annotations

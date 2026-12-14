@@ -72,6 +72,15 @@ GEDCOM7_EXPORTER = {
     "module": "gramps_gedcom7",
 }
 
+# Exporters that read ahead in batches (see `readahead`). The XML exporter
+# reads every class as one walk in sorted order, so every batched row is
+# used. GEDCOM 5.5.1, CSV, vCard, GeneWeb and WFT mostly follow references
+# (GEDCOM sorts by Gramps ID), which now and then looks like a walk: each
+# false start reads and decodes a window of rows nobody asked for. On the
+# Dec 14 lab tree that made GEDCOM 1.6x and CSV 4.5x slower, so they keep
+# their one-row reads.
+READAHEAD_EXTENSIONS = frozenset({"gramps"})
+
 # mimetypes.init()
 
 
@@ -325,7 +334,7 @@ def run_export(
             else:
                 user = User()
             try:
-                with _export_snapshot(db_handle) as snapshot_db:
+                with _export_snapshot(db_handle, extension) as snapshot_db:
                     result = export_function(snapshot_db, file_path, user, options)
             except HandleError:
                 # skipping the reference would silently write an incomplete file
@@ -359,8 +368,18 @@ def _snapshot_reading_ahead(
             yield snapshot_db
 
 
-def _export_snapshot(db_handle: DbReadBase) -> ContextManager[DbReadBase]:
-    """Return the snapshot a plugin exporter reads from.
+def _export_snapshot(
+    db_handle: DbReadBase, extension: str
+) -> ContextManager[DbReadBase]:
+    """Return the snapshot a plugin exporter reads from, reading ahead only
+    for the exporters in `READAHEAD_EXTENSIONS`."""
+    if extension not in READAHEAD_EXTENSIONS:
+        return consistent_read(db_handle)
+    return _readahead_snapshot(db_handle)
+
+
+def _readahead_snapshot(db_handle: DbReadBase) -> ContextManager[DbReadBase]:
+    """Return a snapshot that reads whole-class walks in batches.
 
     The readahead goes on the base database, under any `RestrictedDb`, since
     that's where the one-row reads happen: the policy still decides on every
