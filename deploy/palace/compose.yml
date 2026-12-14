@@ -40,10 +40,12 @@ services:
       GRAMPSWEB_THUMBNAIL_CACHE_CONFIG__CACHE_THRESHOLD: ${GRAMPS_THUMBNAIL_CACHE_THRESHOLD:-150000}
       # Family tree on PostgreSQL via the SharedPostgreSQL addon. The backend of the EXISTING tree comes
       # from its tree dir (pgtree/<id>/database.txt = sharedpostgresql), not from config.
-      # GRAMPSWEB_NEW_DB_BACKEND is deliberately unset: it is only read when creating a NEW tree (multi-tree
-      # mode; single-tree answers 405), and the old value `postgresql` would create the deprecated plain
-      # PostgreSQL backend. Set it to `sharedpostgresql` only as part of a rehearsed multi-tree switch.
-      GRAMPSWEB_TREE: gramps
+      # Multi-tree mode (2026-12-14): TREE="*" lets a site admin create more trees (POST /api/trees/). Each new
+      # tree lands in the SAME PostgreSQL database `gramps` (SharedPostgreSQL hard-codes that name for new
+      # trees) under its own treeid. NEW_DB_BACKEND must be `sharedpostgresql`, never `postgresql` (the
+      # deprecated plain backend). Every user must have a tree (`user fill-tree`), see RUNBOOK §7.
+      GRAMPSWEB_TREE: "*"
+      GRAMPSWEB_NEW_DB_BACKEND: sharedpostgresql
       GRAMPSWEB_MEDIA_PREFIX_TREE: "true"
       GRAMPSWEB_POSTGRES_HOST: ${GRAMPS_PG_HOST:?postgres host}
       GRAMPSWEB_POSTGRES_PORT: ${GRAMPS_PG_PORT:-5432}
