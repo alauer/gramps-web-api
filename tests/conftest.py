@@ -23,6 +23,13 @@ import os
 
 import pytest
 
+# Load Pillow's FreeType core before any test module can import Gtk (Gramps'
+# exporters and tools pull it in). Gtk loaded first binds the system
+# FreeType/HarfBuzz ahead of the copies bundled with Pillow, and Pillow's
+# text layout then goes wrong for the rest of the process: test_ocr renders
+# a near-blank image and Tesseract reads an empty page.
+from PIL import ImageFont  # noqa: F401  # pylint: disable=unused-import
+
 # Configuration from the environment, such as the dev container's, would
 # override the config each test sets up, so tests must never see it.
 for _key in [key for key in os.environ if key.startswith("GRAMPSWEB_")]:
