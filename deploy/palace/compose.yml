@@ -82,7 +82,10 @@ services:
     container_name: grampsweb_celery
     depends_on:
       - grampsweb
-    command: celery -A gramps_webapi.celery worker --loglevel=INFO --concurrency=2
+    # --max-memory-per-child (KiB): a leak guard, not a limit. Celery checks it
+    # between tasks, so it never kills a running export; it replaces a child
+    # (~2 s) after a task left it above ~600 MB. Exports peak at 290-475 MB.
+    command: celery -A gramps_webapi.celery worker --loglevel=INFO --concurrency=2 --max-memory-per-child=600000
     labels:
       - traefik.enable=false
       - com.centurylinklabs.watchtower.enable=false
