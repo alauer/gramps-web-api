@@ -34,6 +34,10 @@ services:
       GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_REDIS_PORT: ${GRAMPS_REDIS_PORT:-6379}
       GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_REDIS_DB: ${GRAMPS_REDIS_DB:?redis db number}
       GRAMPSWEB_REQUEST_CACHE_CONFIG__CACHE_DEFAULT_TIMEOUT: 86400
+      # Thumbnail cache (FileSystemCache on ${GRAMPS_DATA_DIR}/thumbnailcache). Upstream's default threshold
+      # of 1000 entries covers ~3% of the tree's 33k media at one size each, so it evicted constantly.
+      # 150000 = every media object at the UI's sizes (~2-4 GB). Flask parses the env value as JSON -> int.
+      GRAMPSWEB_THUMBNAIL_CACHE_CONFIG__CACHE_THRESHOLD: ${GRAMPS_THUMBNAIL_CACHE_THRESHOLD:-150000}
       # Family tree on PostgreSQL via the SharedPostgreSQL addon. The backend of the EXISTING tree comes
       # from its tree dir (pgtree/<id>/database.txt = sharedpostgresql), not from config.
       # GRAMPSWEB_NEW_DB_BACKEND is deliberately unset: it is only read when creating a NEW tree (multi-tree
