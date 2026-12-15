@@ -76,9 +76,13 @@ def postgres_guard_enabled(environ: Mapping[str, str], required: bool) -> bool:
 
 
 def is_postgres_test(nodeid: str) -> bool:
-    """Whether a test runs against PostgreSQL, judging by its node ID."""
-    _module, _, name = nodeid.partition("::")
-    return bool(_POSTGRES_TEST_PATTERN.search(name))
+    """Whether a test runs against PostgreSQL, judging by its node ID.
+
+    Only the modules in POSTGRES_TEST_MODULES count: elsewhere, e.g. in this
+    guard's own tests, a parameter ID can quote a PostgreSQL node ID.
+    """
+    module, _, name = nodeid.partition("::")
+    return module in POSTGRES_TEST_MODULES and bool(_POSTGRES_TEST_PATTERN.search(name))
 
 
 def module_of(nodeid: str) -> str:

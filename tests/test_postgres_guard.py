@@ -107,6 +107,8 @@ def test_is_postgres_test_withPostgresNodeId_shouldBeTrue(nodeid):
         UNRELATED_TEST,
         # the module name alone must not count
         "tests/test_shared_postgresql.py::test_helper",
+        # nor a node ID quoted in another module's parameter ID
+        f"tests/test_postgres_guard.py::test_is_postgres_test[{SHARED_PG_TEST}]",
     ],
 )
 def test_is_postgres_test_withOtherNodeId_shouldBeFalse(nodeid):
