@@ -95,6 +95,9 @@ _shared_engines: dict[str, Any] = {}
 _shared_engines_lock = threading.Lock()
 # keys (see _shared_schema_key) of shared engines whose undo tables exist
 _initialized_shared_schemas: set[str | None] = set()
+# PostgreSQL advisory lock around creating the undo tables; any constant
+# works as long as it differs from the search index's (search/schema.py)
+_UNDO_SCHEMA_LOCK_KEY = 4146016736
 
 
 def _is_shared_engine(engine) -> bool:
@@ -407,7 +410,10 @@ class DbUndoSQL(DbUndo):
 
     def _ensure_schema(self) -> None:
         """Create the undo DB tables if not already present."""
-        Base.metadata.create_all(self.engine)
+        if self.engine.dialect.name == "postgresql":
+            self._create_postgres_schema()
+        else:
+            Base.metadata.create_all(self.engine)
         if self.engine.dialect.name == "sqlite":
             # create_all skips indexes of existing tables, so older databases
             # never get these. Only cheap on SQLite: on Postgres the
@@ -428,6 +434,22 @@ class DbUndoSQL(DbUndo):
         self._schema_initialized = True
         if _is_shared_engine(self.engine):
             _initialized_shared_schemas.add(_shared_schema_key(self.engine))
+
+    def _create_postgres_schema(self) -> None:
+        """Create the undo DB tables on PostgreSQL, one process at a time.
+
+        `create_all` checks for a table and then creates it, so processes that
+        start together on a fresh database (API workers, celery, xdist) can
+        each see the table missing, and all but one fail with a
+        UniqueViolation on pg_type. The transaction-scoped advisory lock
+        serialises them, and the later ones find the tables in place.
+        """
+        with self.engine.begin() as conn:
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": _UNDO_SCHEMA_LOCK_KEY},
+            )
+            Base.metadata.create_all(conn)
 
     def _make_connection_id(self) -> int:
         """Insert a row into the connection table."""

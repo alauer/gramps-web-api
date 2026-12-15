@@ -52,12 +52,13 @@ jobs:
       - name: Show image size
         run: docker image ls gramps-web-base:test
       - name: Test with pytest
-        # same steps as the test-base-image job in test.yml
+        # same steps as the test-base-image job in test.yml; CI isn't passed
+        # into the container, so the guard needs --require-postgres here
         run: |
           docker run --rm --network host -v "$PWD":/src -w /src \
             -e GRAMPSWEB_TEST_POSTGRES_URL=postgresql://gramps:gramps@localhost:5432/gramps \
             gramps-web-base:test sh -c '
               pip install --no-cache-dir -r requirements-dev.txt &&
               pip install --no-cache-dir .[ai] &&
-              GRAMPSWEB_TEST_ADDONS_DIR=/root/gramps/gramps$GRAMPS_VERSION/plugins pytest -n auto --dist loadfile
+              GRAMPSWEB_TEST_ADDONS_DIR=/root/gramps/gramps$GRAMPS_VERSION/plugins pytest -n auto --dist loadfile --require-postgres -rs
             '
