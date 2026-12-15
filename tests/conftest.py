@@ -25,7 +25,13 @@ import pytest
 
 # Configuration from the environment, such as the dev container's, would
 # override the config each test sets up, so tests must never see it.
-for _key in [key for key in os.environ if key.startswith("GRAMPSWEB_")]:
+# GRAMPSWEB_TEST_* configures the tests, not the app (see postgres_guard.py),
+# and dropping it once made CI skip every PostgreSQL test without a word.
+for _key in [
+    key
+    for key in os.environ
+    if key.startswith("GRAMPSWEB_") and not key.startswith("GRAMPSWEB_TEST_")
+]:
     del os.environ[_key]
 
 
@@ -40,3 +46,40 @@ def clear_dbmanager_caches():
     from gramps_webapi.dbmanager import clear_caches
 
     clear_caches()
+
+
+# The PostgreSQL guard. Its imports are local, like the one above, which also
+# keeps this file's import block free for unrelated changes.
+
+
+def pytest_addoption(parser):
+    """Add the option that makes skipped PostgreSQL tests an error."""
+    from tests.postgres_guard import ENV_POSTGRES_URL, REQUIRE_POSTGRES_OPTION
+
+    parser.addoption(
+        REQUIRE_POSTGRES_OPTION,
+        action="store_true",
+        help=f"fail unless the PostgreSQL tests run (needs {ENV_POSTGRES_URL})",
+    )
+
+
+def pytest_configure(config):
+    """Register the PostgreSQL guard if it is on."""
+    from tests.postgres_guard import (
+        ENV_POSTGRES_URL,
+        REQUIRE_POSTGRES_OPTION,
+        PostgresGuardPlugin,
+        PostgresRunTracker,
+        postgres_guard_enabled,
+    )
+
+    # only the controller sees every report; xdist workers would each see a
+    # fraction and complain about the rest
+    is_xdist_worker = hasattr(config, "workerinput")
+    required = config.getoption(REQUIRE_POSTGRES_OPTION)
+    if is_xdist_worker or not postgres_guard_enabled(os.environ, required):
+        return
+    tracker = PostgresRunTracker(
+        postgres_url_set=bool(os.environ.get(ENV_POSTGRES_URL))
+    )
+    config.pluginmanager.register(PostgresGuardPlugin(tracker), "postgres_guard")
