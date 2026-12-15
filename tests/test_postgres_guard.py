@@ -142,6 +142,23 @@ def test_tracker_problems_withAllPostgresTestsPassed_shouldBeEmpty():
     assert tracker.problems() == []
 
 
+def test_tracker_summary_lines_withPassedAndFailedPostgresTests_shouldListEachOnce():
+    # GIVEN one PostgreSQL test that passed, one whose setup failed, one SQLite:
+    tracker = _tracker_with_url()
+    _record_pass(tracker, SHARED_PG_TEST)
+    tracker.record(SEARCH_INDEX_PG_TEST, "setup", "failed")
+    _record_pass(tracker, SEARCH_INDEX_SQLITE_TEST)
+
+    # WHEN we ask for the log lines,
+    lines = tracker.summary_lines()
+
+    # THEN each PostgreSQL test appears once with its outcome, sorted:
+    assert lines == [
+        f"FAILED {SEARCH_INDEX_PG_TEST}",
+        f"PASSED {SHARED_PG_TEST}",
+    ]
+
+
 def test_tracker_problems_withUrlUnset_shouldReportIt():
     # GIVEN a required run without the URL,
     tracker = PostgresRunTracker(postgres_url_set=False)

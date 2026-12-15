@@ -96,7 +96,8 @@ class PostgresRunTracker:
 
     postgres_url_set: bool
     seen_modules: set[str] = field(default_factory=set)
-    ran: set[str] = field(default_factory=set)
+    # outcome of each PostgreSQL test that ran: "passed" or "failed"
+    results: dict[str, str] = field(default_factory=dict)
     skipped: set[str] = field(default_factory=set)
 
     def record(self, nodeid: str, when: str, outcome: str) -> None:
@@ -106,9 +107,18 @@ class PostgresRunTracker:
             return
         if outcome == "skipped":
             self.skipped.add(nodeid)
-        elif when == "call" or outcome == "failed":
+        elif outcome == "failed":
             # a failure in setup still means the test tried to reach PostgreSQL
-            self.ran.add(nodeid)
+            self.results[nodeid] = "failed"
+        elif when == "call":
+            self.results.setdefault(nodeid, outcome)
+
+    def summary_lines(self) -> list[str]:
+        """One line per PostgreSQL test that ran, for the CI log."""
+        return [
+            f"{outcome.upper()} {nodeid}"
+            for nodeid, outcome in sorted(self.results.items())
+        ]
 
     def problems(self) -> list[str]:
         """Why the PostgreSQL tests did not all run; empty if they did."""
@@ -116,9 +126,10 @@ class PostgresRunTracker:
         if not self.postgres_url_set:
             problems.append(f"{ENV_POSTGRES_URL} is not set")
         problems += [
-            f"{nodeid} was skipped" for nodeid in sorted(self.skipped - self.ran)
+            f"{nodeid} was skipped"
+            for nodeid in sorted(self.skipped - self.results.keys())
         ]
-        ran_modules = {module_of(nodeid) for nodeid in self.ran}
+        ran_modules = {module_of(nodeid) for nodeid in self.results}
         for module in sorted(POSTGRES_TEST_MODULES & self.seen_modules):
             if module not in ran_modules:
                 # module-level getenv: without the URL at import time there
@@ -141,6 +152,17 @@ class PostgresGuardPlugin:
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         """Feed every test phase report to the tracker."""
         self.tracker.record(report.nodeid, report.when, report.outcome)
+
+    def pytest_terminal_summary(self, terminalreporter) -> None:
+        """List the PostgreSQL tests that ran, so the CI log shows them.
+
+        Without this a green log says nothing about PostgreSQL, which is
+        how nobody noticed that it never ran.
+        """
+        lines = self.tracker.summary_lines()
+        terminalreporter.write_sep("=", f"{len(lines)} PostgreSQL tests ran")
+        for line in lines:
+            terminalreporter.write_line(line)
 
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
